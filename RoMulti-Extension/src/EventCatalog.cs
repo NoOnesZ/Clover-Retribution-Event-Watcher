@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -6,7 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 
-namespace RoMulti
+namespace CloverEventWatcher
 {
     public enum EventAlertLevel
     {
@@ -43,130 +43,6 @@ namespace RoMulti
         }
     }
 
-    public sealed class RoMultiConfig
-    {
-        public string WebhookUrl { get; set; }
-        public string PingText { get; set; }
-        public string PrivateServerCode { get; set; }
-        public int ScanIntervalSeconds { get; set; }
-        public bool AttachScreenshot { get; set; }
-        public bool AlertOnMapChange { get; set; }
-        public bool BackgroundChatHover { get; set; }
-        public bool WakeChatOnAntiAfk { get; set; }
-        public bool WatchMainToo { get; set; }
-        public bool AutoPeekEnabled { get; set; }
-        public int AutoPeekIntervalSeconds { get; set; }
-        public bool AntiAfkEnabled { get; set; }
-        public bool ResetCharOnAntiAfk { get; set; }
-        public bool AntiAfkMainWhenIdle { get; set; }
-        public int AntiAfkIntervalMinutes { get; set; }
-        public Dictionary<string, string> EventLevels { get; set; }
-
-        public RoMultiConfig()
-        {
-            WebhookUrl = "";
-            PingText = "@everyone";
-            PrivateServerCode = "";
-            ScanIntervalSeconds = 3;
-            AttachScreenshot = true;
-            AlertOnMapChange = true;
-            BackgroundChatHover = true;
-            WakeChatOnAntiAfk = true;
-            WatchMainToo = true;
-            AutoPeekEnabled = true;
-            AutoPeekIntervalSeconds = 45;
-            AntiAfkEnabled = false;
-            AntiAfkIntervalMinutes = 7;
-            EventLevels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        }
-
-        public static string GetDefaultPath()
-        {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            return Path.Combine(baseDir, "romulti-config.json");
-        }
-
-        public static RoMultiConfig Load(string path = null)
-        {
-            string p = path ?? GetDefaultPath();
-            var cfg = new RoMultiConfig();
-            try
-            {
-                if (!File.Exists(p)) return cfg;
-                string raw = File.ReadAllText(p, Encoding.UTF8);
-                var ser = new JavaScriptSerializer();
-                var loaded = ser.Deserialize<RoMultiConfig>(raw);
-                if (loaded != null)
-                {
-                    cfg = loaded;
-                    if (cfg.EventLevels == null)
-                        cfg.EventLevels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    if (cfg.ScanIntervalSeconds < 2 || cfg.ScanIntervalSeconds > 60)
-                        cfg.ScanIntervalSeconds = 3;
-                    if (cfg.AntiAfkIntervalMinutes < 3 || cfg.AntiAfkIntervalMinutes > 18)
-                        cfg.AntiAfkIntervalMinutes = 7;
-                    if (cfg.AutoPeekIntervalSeconds < 15 || cfg.AutoPeekIntervalSeconds > 300)
-                        cfg.AutoPeekIntervalSeconds = 45;
-                    if (string.IsNullOrWhiteSpace(cfg.PingText))
-                        cfg.PingText = "@everyone";
-                    // Upgrade older configs that did not have new chat-wake keys yet
-                    if (raw.IndexOf("BackgroundChatHover", StringComparison.OrdinalIgnoreCase) < 0)
-                        cfg.BackgroundChatHover = true;
-                    if (raw.IndexOf("WakeChatOnAntiAfk", StringComparison.OrdinalIgnoreCase) < 0)
-                        cfg.WakeChatOnAntiAfk = true;
-                    if (raw.IndexOf("WatchMainToo", StringComparison.OrdinalIgnoreCase) < 0)
-                        cfg.WatchMainToo = true;
-                    if (raw.IndexOf("AutoPeekEnabled", StringComparison.OrdinalIgnoreCase) < 0)
-                        cfg.AutoPeekEnabled = true;
-                }
-            }
-            catch
-            {
-                // Corrupt config falls back cleanly to defaults
-            }
-            return cfg;
-        }
-
-        public void Save(string path = null)
-        {
-            string destination = Path.GetFullPath(path ?? GetDefaultPath());
-            string temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            var ser = new JavaScriptSerializer();
-            try
-            {
-                File.WriteAllText(temporary, ser.Serialize(this), Encoding.UTF8);
-                if (File.Exists(destination))
-                    File.Replace(temporary, destination, null);
-                else
-                    File.Move(temporary, destination);
-            }
-            finally
-            {
-                try { File.Delete(temporary); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-        }
-
-        public EventAlertLevel GetEffectiveLevel(EventRule rule)
-        {
-            string val;
-            if (EventLevels != null && EventLevels.TryGetValue(rule.Id, out val))
-            {
-                EventAlertLevel parsed;
-                if (Enum.TryParse<EventAlertLevel>(val, true, out parsed))
-                    return parsed;
-            }
-            return rule.DefaultLevel;
-        }
-
-        public void SetLevel(string ruleId, EventAlertLevel level)
-        {
-            if (EventLevels == null)
-                EventLevels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            EventLevels[ruleId] = level.ToString();
-        }
-    }
 
     public static class EventCatalog
     {
@@ -984,19 +860,19 @@ namespace RoMulti
             return s;
         }
 
-        public static List<MatchedEvent> MatchLines(IEnumerable<string> ocrLines, RoMultiConfig config)
+        public static List<MatchedEvent> MatchLines(IEnumerable<string> ocrLines, CloverConfig config)
         {
             List<string> unusedTimeline;
             return MatchInternal(ocrLines, config, true, out unusedTimeline);
         }
 
-        public static List<MatchedEvent> MatchAllOccurrences(IEnumerable<string> ocrLines, RoMultiConfig config)
+        public static List<MatchedEvent> MatchAllOccurrences(IEnumerable<string> ocrLines, CloverConfig config)
         {
             List<string> unusedTimeline;
             return MatchInternal(ocrLines, config, false, out unusedTimeline);
         }
 
-        public static List<MatchedEvent> MatchAllOccurrences(IEnumerable<string> ocrLines, RoMultiConfig config, out List<string> stitchedTimeline)
+        public static List<MatchedEvent> MatchAllOccurrences(IEnumerable<string> ocrLines, CloverConfig config, out List<string> stitchedTimeline)
         {
             return MatchInternal(ocrLines, config, false, out stitchedTimeline);
         }
@@ -1162,7 +1038,7 @@ namespace RoMulti
 
         private static List<MatchedEvent> MatchInternal(
             IEnumerable<string> ocrLines,
-            RoMultiConfig config,
+            CloverConfig config,
             bool deduplicatePerRule,
             out List<string> stitchedTimeline)
         {
@@ -1569,7 +1445,7 @@ namespace RoMulti
             bool deduplicatePerRule,
             EventRule rule,
             string rawLine,
-            RoMultiConfig config,
+            CloverConfig config,
             int timelineIndex,
             List<int> sourceLineIndices)
         {
@@ -1908,3 +1784,4 @@ namespace RoMulti
         }
     }
 }
+

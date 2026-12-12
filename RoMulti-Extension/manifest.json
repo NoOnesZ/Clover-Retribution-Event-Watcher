@@ -1,0 +1,11 @@
+{
+  "id": "clover-event-watcher",
+  "name": "Clover Event Watcher",
+  "version": "1.6.0",
+  "apiVersion": 1,
+  "author": "NoOnesZ",
+  "description": "WinRT 2-pass OCR event watcher & Discord alerts for Clover Retribution.",
+  "entryAssembly": "CloverEventWatcher.dll",
+  "entryType": "CloverEventWatcher.CloverExtension",
+  "repoUrl": "https://github.com/NoOnesZ/Clover-Retribution-Event-Watcher"
+}

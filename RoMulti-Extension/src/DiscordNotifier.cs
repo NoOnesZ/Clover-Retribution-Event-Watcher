@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -10,7 +10,9 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
-namespace RoMulti
+using RoMulti.Extensions;
+
+namespace CloverEventWatcher
 {
     public sealed class DiscordSendResult
     {
@@ -762,7 +764,7 @@ namespace RoMulti
             string webhookUrl,
             string pingText,
             MatchedEvent ev,
-            RobloxInstanceInfo inst,
+            ExtensionInstanceSnapshot inst,
             RobloxServerInfo server,
             byte[] chatScreenshotPng,
             bool skipTimeDedupe = false,
@@ -792,7 +794,7 @@ namespace RoMulti
         }
 
         internal static Dictionary<string, object> BuildEventPayload(string pingText, MatchedEvent ev,
-            RobloxInstanceInfo inst, RobloxServerInfo server, bool attachImage, string privateServerCode)
+            ExtensionInstanceSnapshot inst, RobloxServerInfo server, bool attachImage, string privateServerCode)
         {
             bool isPing = ev.EffectiveLevel == EventAlertLevel.Ping;
             var fields = new List<Dictionary<string, object>>();
@@ -837,7 +839,7 @@ namespace RoMulti
         public async Task<DiscordSendResult> SendMapChangeAlertAsync(
             string webhookUrl,
             string pingText,
-            RobloxInstanceInfo inst,
+            ExtensionInstanceSnapshot inst,
             string oldPlaceId,
             RobloxServerInfo newServer,
             string privateServerCode = null)
@@ -1084,3 +1086,4 @@ namespace RoMulti
         }
     }
 }
+

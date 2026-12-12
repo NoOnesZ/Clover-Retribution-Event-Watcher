@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -6,7 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace RoMulti
+namespace CloverEventWatcher
 {
     public sealed class RobloxServerInfo
     {
@@ -205,3 +205,4 @@ namespace RoMulti
         }
     }
 }
+

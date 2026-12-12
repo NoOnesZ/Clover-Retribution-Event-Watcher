@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -11,7 +11,7 @@ using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 using Windows.Storage.Streams;
 
-namespace RoMulti
+namespace CloverEventWatcher
 {
     public enum ChatRegionMode
     {
@@ -1570,3 +1570,4 @@ namespace RoMulti
         }
     }
 }
+

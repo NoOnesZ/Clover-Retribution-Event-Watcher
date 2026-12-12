@@ -1,8 +1,8 @@
-# Clover Retribution Event Watcher
+﻿# Clover Retribution Event Watcher
 
-Event Watcher membaca chat Clover Retribution dengan OCR dan dapat mengirim notifikasi event baru ke Discord.
+Event Watcher membaca chat Clover Retribution dengan OCR dan mengirim notifikasi event baru ke Discord.
 
-- [Android](Android/README.md) mendukung Android 8.0 ke atas. Buat APK dari source dengan petunjuk build, lalu isi webhook, kode Private Server, dan ID pengguna Discord sesuai kebutuhan. Tekan **Mulai pemantauan** dan izinkan tangkap layar.
-- [Windows](Legacy-Windows/README.md) berisi watcher WPF x64. Buat executable dengan menjalankan `powershell -ExecutionPolicy Bypass -File .\build.ps1` dari folder `Legacy-Windows`. Pengaturan Discord tersedia di tab **Event Watcher & Anti-AFK**.
+- **[RoMulti Extension (Windows)](RoMulti-Extension/README.md)** — Add-on resmi untuk **RoMulti v1.5.0+**. Install langsung dari tab **Extensions → + Add** di RoMulti dengan menempel link repo ini (https://github.com/NoOnesZ/Clover-Retribution-Event-Watcher).
+- **[Android](Android/README.md)** — Aplikasi Android 8.0+ untuk memantau layar & mengirim alert Discord.
 
-Pengaturan disimpan secara lokal. Android menggunakan preferensi aplikasi dan Windows menggunakan file yang dicakup oleh `.gitignore`.
+Pengaturan disimpan secara lokal di perangkat masing-masing (di folder data extension %LocalAppData%\RoMulti\Extensions\clover-event-watcher\data\ untuk Windows dan preferensi aplikasi untuk Android).
