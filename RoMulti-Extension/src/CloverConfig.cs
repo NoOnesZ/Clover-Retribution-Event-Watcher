@@ -39,6 +39,35 @@ namespace CloverEventWatcher
             EventLevels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
 
+        public CloverConfig Clone()
+        {
+            var copy = new CloverConfig
+            {
+                WebhookUrl = WebhookUrl ?? "",
+                UseSharedRoMultiWebhook = UseSharedRoMultiWebhook,
+                PingText = PingText ?? "@everyone",
+                PrivateServerCode = PrivateServerCode ?? "",
+                ScanIntervalSeconds = ScanIntervalSeconds,
+                AttachScreenshot = AttachScreenshot,
+                AlertOnMapChange = AlertOnMapChange,
+                BackgroundChatHover = BackgroundChatHover,
+                WakeChatOnAntiAfk = WakeChatOnAntiAfk,
+                WatchMainToo = WatchMainToo,
+                AutoPeekEnabled = AutoPeekEnabled,
+                AutoPeekIntervalSeconds = AutoPeekIntervalSeconds,
+                EventLevels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            };
+            if (EventLevels != null)
+            {
+                foreach (var kv in EventLevels)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                        copy.EventLevels[kv.Key] = kv.Value;
+                }
+            }
+            return copy;
+        }
+
         public static CloverConfig Load(string path)
         {
             var cfg = new CloverConfig();
@@ -51,7 +80,7 @@ namespace CloverEventWatcher
                 if (loaded != null)
                 {
                     cfg = loaded;
-                    Normalize(cfg, raw);
+                    Normalize(cfg);
                 }
             }
             catch
@@ -70,26 +99,30 @@ namespace CloverEventWatcher
             var loaded = ser.Deserialize<CloverConfig>(raw);
             if (loaded == null) return null;
             loaded.UseSharedRoMultiWebhook = false;
-            Normalize(loaded, raw);
+            Normalize(loaded);
             return loaded;
         }
 
-        private static void Normalize(CloverConfig cfg, string raw)
+        private static void Normalize(CloverConfig cfg)
         {
-            if (cfg.EventLevels == null)
-                cfg.EventLevels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            // JavaScriptSerializer replaces EventLevels with a case-sensitive dictionary; rebuild case-insensitively.
+            var normalizedLevels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (cfg.EventLevels != null)
+            {
+                foreach (var kv in cfg.EventLevels)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                        normalizedLevels[kv.Key] = kv.Value;
+                }
+            }
+            cfg.EventLevels = normalizedLevels;
+
             if (cfg.ScanIntervalSeconds < 2 || cfg.ScanIntervalSeconds > 60)
                 cfg.ScanIntervalSeconds = 3;
             if (cfg.AutoPeekIntervalSeconds < 15 || cfg.AutoPeekIntervalSeconds > 300)
                 cfg.AutoPeekIntervalSeconds = 45;
             if (string.IsNullOrWhiteSpace(cfg.PingText))
                 cfg.PingText = "@everyone";
-            if (raw.IndexOf("BackgroundChatHover", StringComparison.OrdinalIgnoreCase) < 0)
-                cfg.BackgroundChatHover = true;
-            if (raw.IndexOf("WakeChatOnAntiAfk", StringComparison.OrdinalIgnoreCase) < 0)
-                cfg.WakeChatOnAntiAfk = true;
-            if (raw.IndexOf("AutoPeekEnabled", StringComparison.OrdinalIgnoreCase) < 0)
-                cfg.AutoPeekEnabled = true;
         }
 
         public void Save(string path)

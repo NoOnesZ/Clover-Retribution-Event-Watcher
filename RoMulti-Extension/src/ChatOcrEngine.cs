@@ -22,7 +22,6 @@ namespace CloverEventWatcher
 
     public sealed class OcrLineBox
     {
-        public double PreviewMinX { get; set; }
         public double PreviewMaxX { get; set; }
         public double PreviewTopY { get; set; }
         public double PreviewBottomY { get; set; }
@@ -53,10 +52,9 @@ namespace CloverEventWatcher
         public int BottomCropOriginY { get; set; }
         public int BottomPreviewOffsetY { get; set; }
         public byte[] CombinedPreviewPng { get; set; }
-        public int PreviewWidth { get; set; }
-        public int PreviewHeight { get; set; }
         public bool LooksBlack { get; set; }
         public string Error { get; set; }
+        public bool HasFrame { get { return TopCrop != null || BottomCrop != null; } }
 
         public void Dispose()
         {
@@ -169,15 +167,11 @@ namespace CloverEventWatcher
             if (mode == ChatRegionMode.BottomLeftKingdom && bottomCrop != null)
             {
                 raw.BottomPreviewOffsetY = 0;
-                raw.PreviewWidth = bottomCrop.Width;
-                raw.PreviewHeight = bottomCrop.Height;
                 raw.CombinedPreviewPng = EncodeBitmapToPng(bottomCrop);
             }
             else if (mode == ChatRegionMode.TopLeftJungle && topCrop != null)
             {
                 raw.BottomPreviewOffsetY = 0;
-                raw.PreviewWidth = topCrop.Width;
-                raw.PreviewHeight = topCrop.Height;
                 raw.CombinedPreviewPng = EncodeBitmapToPng(topCrop);
             }
             else if (topCrop != null && bottomCrop != null)
@@ -185,8 +179,6 @@ namespace CloverEventWatcher
                 raw.BottomPreviewOffsetY = topCrop.Height + 4;
                 using (var combined = CombineVerticalPreview(topCrop, bottomCrop))
                 {
-                    raw.PreviewWidth = combined.Width;
-                    raw.PreviewHeight = combined.Height;
                     raw.CombinedPreviewPng = EncodeBitmapToPng(combined);
                 }
             }
@@ -196,7 +188,7 @@ namespace CloverEventWatcher
         public static async Task<ChatCaptureResult> RecognizeFromRawCropsAsync(RawDualCrop raw)
         {
             var res = new ChatCaptureResult();
-            if (raw == null || (raw.TopCrop == null && raw.BottomCrop == null))
+            if (raw == null || !raw.HasFrame)
             {
                 res.DiagnosticNote = raw != null && !string.IsNullOrEmpty(raw.Error) ? raw.Error : "No frame captured.";
                 return res;
@@ -216,13 +208,13 @@ namespace CloverEventWatcher
 
             if (raw.TopCrop != null)
             {
-                var topLines = await RecognizePositionedLinesAsync(raw.TopCrop, raw.TopCropOriginY, previewOffsetY: 0, cropTag: "top");
+                var topLines = await RecognizePositionedLinesAsync(raw.TopCrop, raw.TopCropOriginY, previewOffsetY: 0, cropTag: "top").ConfigureAwait(false);
                 allPositioned.AddRange(topLines);
             }
 
             if (raw.BottomCrop != null)
             {
-                var bottomLines = await RecognizePositionedLinesAsync(raw.BottomCrop, raw.BottomCropOriginY, previewOffsetY: raw.BottomPreviewOffsetY, cropTag: "bot");
+                var bottomLines = await RecognizePositionedLinesAsync(raw.BottomCrop, raw.BottomCropOriginY, previewOffsetY: raw.BottomPreviewOffsetY, cropTag: "bot").ConfigureAwait(false);
                 if (allPositioned.Count == 0)
                     allPositioned.AddRange(bottomLines);
                 else
@@ -242,7 +234,6 @@ namespace CloverEventWatcher
                 merged.Add(p.Text);
                 boxes.Add(new OcrLineBox
                 {
-                    PreviewMinX = p.MinX,
                     PreviewMaxX = p.MaxX,
                     PreviewTopY = p.PreviewTopY,
                     PreviewBottomY = p.PreviewBottomY
@@ -251,14 +242,6 @@ namespace CloverEventWatcher
 
             res.OcrLines = merged;
             res.LineBoxes = boxes;
-
-            string regionLabel = raw.RegionMode == ChatRegionMode.BottomLeftKingdom
-                ? "1st Kingdom Chat Box (Bottom-Left ONLY)"
-                : (raw.RegionMode == ChatRegionMode.TopLeftJungle
-                    ? "Jungle Chat Box (Top-Left ONLY)"
-                    : "Dual Chat Corners");
-            res.DiagnosticNote = string.Format("Captured {0} [{1}x{2}], OCR read {3} line(s).",
-                regionLabel, raw.PreviewWidth, raw.PreviewHeight, res.OcrLines.Count);
             return res;
         }
 
@@ -288,7 +271,7 @@ namespace CloverEventWatcher
                 foundAny = true;
             }
 
-            if (!foundAny || maxY <= minY)
+            if (!foundAny || maxY <= minY || (sourceLineIndices.Count > 1 && (maxY - minY) > 160))
                 return cap.RawCropPng;
 
             try
@@ -339,20 +322,12 @@ namespace CloverEventWatcher
             {
                 try
                 {
-                    return await RecognizeFromRawCropsAsync(raw);
+                    return await RecognizeFromRawCropsAsync(raw).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     return new ChatCaptureResult { DiagnosticNote = "OCR capture error: " + ex.Message };
                 }
-            }
-        }
-
-        public static async Task<List<string>> RecognizeFromImageFileAsync(string imagePath)
-        {
-            using (var bmp = (Bitmap)Image.FromFile(imagePath))
-            {
-                return await RecognizeChatLinesAsync(bmp);
             }
         }
 
@@ -368,16 +343,7 @@ namespace CloverEventWatcher
             public string SourceTag;
         }
 
-        public static async Task<List<string>> RecognizeChatLinesAsync(Bitmap rawCrop)
-        {
-            var positioned = await RecognizePositionedLinesAsync(rawCrop, originY: 0, previewOffsetY: 0, cropTag: "crop");
-            var merged = new List<string>(positioned.Count);
-            foreach (var p in positioned)
-                merged.Add(p.Text);
-            return merged;
-        }
-
-        internal static int ComputeAdaptiveScale(int cropWidth, int cropHeight, int pad)
+        private static int ComputeAdaptiveScale(int cropWidth, int cropHeight, int pad)
         {
             if (cropWidth <= 0 || cropHeight <= 0) return 3;
             int desired = (cropWidth < 340 || cropHeight < 170) ? 4 : 3;
@@ -421,7 +387,7 @@ namespace CloverEventWatcher
             // Pass 1: Adaptive high-quality color upscale + gentle sharpen (best on dark chat boxes & low-res fonts)
             using (var pass1 = UpscaleColorClean(rawCrop, scale: scale, pad: pad))
             {
-                var lines1 = await RunWinRtOcrPositionedAsync(engine, pass1, cropTag + ":p1", scale, pad, originY, previewOffsetY, rawCrop.Width);
+                var lines1 = await RunWinRtOcrPositionedAsync(engine, pass1, cropTag + ":p1", scale, pad, originY, previewOffsetY, rawCrop.Width).ConfigureAwait(false);
                 positioned.AddRange(lines1);
             }
 
@@ -429,7 +395,7 @@ namespace CloverEventWatcher
             // gray outlines, while wiping solid orange walls, neon purple floors, and bright white stairs to pure white!)
             using (var pass2 = IsolateOutlinedChatText(rawCrop, scale: scale, pad: pad))
             {
-                var lines2 = await RunWinRtOcrPositionedAsync(engine, pass2, cropTag + ":p2", scale, pad, originY, previewOffsetY, rawCrop.Width);
+                var lines2 = await RunWinRtOcrPositionedAsync(engine, pass2, cropTag + ":p2", scale, pad, originY, previewOffsetY, rawCrop.Width).ConfigureAwait(false);
                 MergePositionedLines(positioned, lines2);
             }
 
@@ -444,7 +410,7 @@ namespace CloverEventWatcher
             {
                 if (purplePass != null)
                 {
-                    var linesPurple = await RunWinRtOcrPositionedAsync(engine, purplePass, cropTag + ":purple", priorityScale, pad, originY, previewOffsetY, rawCrop.Width);
+                    var linesPurple = await RunWinRtOcrPositionedAsync(engine, purplePass, cropTag + ":purple", priorityScale, pad, originY, previewOffsetY, rawCrop.Width).ConfigureAwait(false);
                     MergePositionedLines(positioned, linesPurple);
                 }
             }
@@ -456,7 +422,7 @@ namespace CloverEventWatcher
             {
                 if (accentPass != null)
                 {
-                    var linesAccent = await RunWinRtOcrPositionedAsync(engine, accentPass, cropTag + ":accent", priorityScale, pad, originY, previewOffsetY, rawCrop.Width);
+                    var linesAccent = await RunWinRtOcrPositionedAsync(engine, accentPass, cropTag + ":accent", priorityScale, pad, originY, previewOffsetY, rawCrop.Width).ConfigureAwait(false);
                     MergePositionedLines(positioned, linesAccent);
                 }
             }
@@ -465,9 +431,9 @@ namespace CloverEventWatcher
             // windows when no event/rift line was recovered yet (only replaces a Y-band if OCR quality is strictly higher).
             if (positioned.Count == 0 || (scale >= 4 && !HasAnyEventOrPriorityLine(positioned)))
             {
-                using (var pass3 = PreprocessBitmap(rawCrop, scale: scale, pad: pad, mode: PreprocessMode.ColoredEventText))
+                using (var pass3 = PreprocessColoredEventText(rawCrop, scale: scale, pad: pad))
                 {
-                    var lines3 = await RunWinRtOcrPositionedAsync(engine, pass3, cropTag + ":p3", scale, pad, originY, previewOffsetY, rawCrop.Width);
+                    var lines3 = await RunWinRtOcrPositionedAsync(engine, pass3, cropTag + ":p3", scale, pad, originY, previewOffsetY, rawCrop.Width).ConfigureAwait(false);
                     MergePositionedLines(positioned, lines3);
                 }
             }
@@ -624,14 +590,22 @@ namespace CloverEventWatcher
                 SharpenBitmapInPlace(work, scale >= 4 ? 0.24f : 0.16f);
 
                 var dst = new Bitmap(dstW, dstH, PixelFormat.Format32bppArgb);
-                using (var g = Graphics.FromImage(dst))
+                try
                 {
-                    g.Clear(Color.FromArgb(28, 28, 34));
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.DrawImage(work, pad, pad, src.Width * scale, src.Height * scale);
+                    using (var g = Graphics.FromImage(dst))
+                    {
+                        g.Clear(Color.FromArgb(28, 28, 34));
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(work, pad, pad, src.Width * scale, src.Height * scale);
+                    }
+                    return dst;
                 }
-                return dst;
+                catch
+                {
+                    dst.Dispose();
+                    throw;
+                }
             }
             finally
             {
@@ -692,13 +666,7 @@ namespace CloverEventWatcher
             }
         }
 
-        public static Bitmap CropTopLeftChat(Bitmap fullBmp)
-        {
-            int unusedY;
-            return CropTopLeftChat(fullBmp, out unusedY);
-        }
-
-        public static Bitmap CropTopLeftChat(Bitmap fullBmp, out int cropY)
+        private static Bitmap CropTopLeftChat(Bitmap fullBmp, out int cropY)
         {
             int fullW = fullBmp.Width;
             int fullH = fullBmp.Height;
@@ -715,20 +683,22 @@ namespace CloverEventWatcher
             if (cropH < 40) { cropY = 0; cropH = fullH; }
 
             var cropBmp = new Bitmap(cropW, cropH, PixelFormat.Format32bppArgb);
-            using (var gc = Graphics.FromImage(cropBmp))
+            try
             {
-                gc.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(0, cropY, cropW, cropH), GraphicsUnit.Pixel);
+                using (var gc = Graphics.FromImage(cropBmp))
+                {
+                    gc.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(0, cropY, cropW, cropH), GraphicsUnit.Pixel);
+                }
+                return cropBmp;
             }
-            return cropBmp;
+            catch
+            {
+                cropBmp.Dispose();
+                throw;
+            }
         }
 
-        public static Bitmap CropBottomLeftChat(Bitmap fullBmp)
-        {
-            int unusedY;
-            return CropBottomLeftChat(fullBmp, out unusedY);
-        }
-
-        public static Bitmap CropBottomLeftChat(Bitmap fullBmp, out int cropY)
+        private static Bitmap CropBottomLeftChat(Bitmap fullBmp, out int cropY)
         {
             int fullW = fullBmp.Width;
             int fullH = fullBmp.Height;
@@ -744,11 +714,19 @@ namespace CloverEventWatcher
             cropY = Math.Max(0, fullH - cropH);
 
             var cropBmp = new Bitmap(cropW, cropH, PixelFormat.Format32bppArgb);
-            using (var gc = Graphics.FromImage(cropBmp))
+            try
             {
-                gc.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(0, cropY, cropW, cropH), GraphicsUnit.Pixel);
+                using (var gc = Graphics.FromImage(cropBmp))
+                {
+                    gc.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(0, cropY, cropW, cropH), GraphicsUnit.Pixel);
+                }
+                return cropBmp;
             }
-            return cropBmp;
+            catch
+            {
+                cropBmp.Dispose();
+                throw;
+            }
         }
 
         private static Bitmap CombineVerticalPreview(Bitmap topCrop, Bitmap bottomCrop)
@@ -757,17 +735,25 @@ namespace CloverEventWatcher
             int divider = 4;
             int h = topCrop.Height + divider + bottomCrop.Height;
             var combined = new Bitmap(w, h, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(combined))
+            try
             {
-                g.Clear(Color.FromArgb(20, 24, 34));
-                g.DrawImage(topCrop, 0, 0, topCrop.Width, topCrop.Height);
-                using (var pen = new SolidBrush(Color.FromArgb(59, 130, 246)))
+                using (var g = Graphics.FromImage(combined))
                 {
-                    g.FillRectangle(pen, 0, topCrop.Height, w, divider);
+                    g.Clear(Color.FromArgb(20, 24, 34));
+                    g.DrawImage(topCrop, 0, 0, topCrop.Width, topCrop.Height);
+                    using (var pen = new SolidBrush(Color.FromArgb(59, 130, 246)))
+                    {
+                        g.FillRectangle(pen, 0, topCrop.Height, w, divider);
+                    }
+                    g.DrawImage(bottomCrop, 0, topCrop.Height + divider, bottomCrop.Width, bottomCrop.Height);
                 }
-                g.DrawImage(bottomCrop, 0, topCrop.Height + divider, bottomCrop.Width, bottomCrop.Height);
+                return combined;
             }
-            return combined;
+            catch
+            {
+                combined.Dispose();
+                throw;
+            }
         }
 
         private static bool CaptureChatCropsForMode(
@@ -828,23 +814,32 @@ namespace CloverEventWatcher
                     return false;
                 }
 
-                if (mode == ChatRegionMode.BottomLeftKingdom)
+                try
                 {
-                    bottomCrop = CropBottomLeftChat(fullBmp, out bottomOriginY);
-                    looksBlack = CheckIsMostlyBlack(bottomCrop);
+                    if (mode == ChatRegionMode.BottomLeftKingdom)
+                    {
+                        bottomCrop = CropBottomLeftChat(fullBmp, out bottomOriginY);
+                        looksBlack = CheckIsMostlyBlack(bottomCrop);
+                    }
+                    else if (mode == ChatRegionMode.TopLeftJungle)
+                    {
+                        topCrop = CropTopLeftChat(fullBmp, out topOriginY);
+                        looksBlack = CheckIsMostlyBlack(topCrop);
+                    }
+                    else
+                    {
+                        topCrop = CropTopLeftChat(fullBmp, out topOriginY);
+                        bottomCrop = CropBottomLeftChat(fullBmp, out bottomOriginY);
+                        looksBlack = CheckIsMostlyBlack(topCrop) && CheckIsMostlyBlack(bottomCrop);
+                    }
+                    return true;
                 }
-                else if (mode == ChatRegionMode.TopLeftJungle)
+                catch
                 {
-                    topCrop = CropTopLeftChat(fullBmp, out topOriginY);
-                    looksBlack = CheckIsMostlyBlack(topCrop);
+                    if (topCrop != null) { topCrop.Dispose(); topCrop = null; }
+                    if (bottomCrop != null) { bottomCrop.Dispose(); bottomCrop = null; }
+                    throw;
                 }
-                else
-                {
-                    topCrop = CropTopLeftChat(fullBmp, out topOriginY);
-                    bottomCrop = CropBottomLeftChat(fullBmp, out bottomOriginY);
-                    looksBlack = CheckIsMostlyBlack(topCrop) && CheckIsMostlyBlack(bottomCrop);
-                }
-                return true;
             }
         }
 
@@ -887,54 +882,47 @@ namespace CloverEventWatcher
             }
         }
 
-        private enum PreprocessMode
-        {
-            ColoredEventText,
-            BrightText
-        }
-
-        private static Bitmap PreprocessBitmap(Bitmap src, int scale, int pad, PreprocessMode mode)
+        private static Bitmap PreprocessColoredEventText(Bitmap src, int scale, int pad)
         {
             int dstW = (src.Width * scale) + (pad * 2);
             int dstH = (src.Height * scale) + (pad * 2);
             var dst = new Bitmap(dstW, dstH, PixelFormat.Format32bppArgb);
-
-            using (var g = Graphics.FromImage(dst))
-            {
-                g.Clear(Color.Black);
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.DrawImage(src, pad, pad, src.Width * scale, src.Height * scale);
-            }
-
-            var rect = new Rectangle(0, 0, dstW, dstH);
-            BitmapData data = dst.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
             try
             {
-                int stride = data.Stride;
-                int totalBytes = Math.Abs(stride) * dstH;
-                byte[] buf = new byte[totalBytes];
-                Marshal.Copy(data.Scan0, buf, 0, totalBytes);
-
-                for (int y = 0; y < dstH; y++)
+                using (var g = Graphics.FromImage(dst))
                 {
-                    int row = y * stride;
-                    for (int x = 0; x < dstW; x++)
+                    g.Clear(Color.Black);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(src, pad, pad, src.Width * scale, src.Height * scale);
+                }
+
+                var rect = new Rectangle(0, 0, dstW, dstH);
+                BitmapData data = dst.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = data.Stride;
+                    int totalBytes = Math.Abs(stride) * dstH;
+                    byte[] buf = new byte[totalBytes];
+                    Marshal.Copy(data.Scan0, buf, 0, totalBytes);
+
+                    for (int y = 0; y < dstH; y++)
                     {
-                        int idx = row + x * 4;
-                        byte b = buf[idx];
-                        byte g = buf[idx + 1];
-                        byte r = buf[idx + 2];
-
-                        byte maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
-                        byte minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                        int sat = maxC - minC;
-
-                        int outVal;
-                        if (mode == PreprocessMode.ColoredEventText)
+                        int row = y * stride;
+                        for (int x = 0; x < dstW; x++)
                         {
-                            // Pass 1: Smooth anti-aliased saturation isolation (eliminates bright white/gray sky
-                            // while preserving smooth anti-aliased strokes of purple, gold, red, and blue text!)
+                            int idx = row + x * 4;
+                            byte b = buf[idx];
+                            byte g = buf[idx + 1];
+                            byte r = buf[idx + 2];
+
+                            byte maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                            byte minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                            int sat = maxC - minC;
+
+                            // Smooth anti-aliased saturation isolation (eliminates bright white/gray sky
+                            // while preserving smooth anti-aliased strokes of purple, gold, red, and blue text)
+                            int outVal;
                             if (sat < 34 || maxC < 85)
                             {
                                 outVal = 255;
@@ -945,40 +933,29 @@ namespace CloverEventWatcher
                                 if (strength > 255) strength = 255;
                                 outVal = 255 - strength;
                             }
-                        }
-                        else
-                        {
-                            // Pass 2: Smooth anti-aliased max-channel inversion on dark translucent chat box
-                            // (preserves every thin stroke of deep red [Leak]/Blood Wisp, purple, gold, and white text!)
-                            int sig = Math.Max((int)maxC, (int)(sat * 1.35));
-                            if (sig < 78)
-                            {
-                                outVal = 255;
-                            }
-                            else
-                            {
-                                int strength = (int)((sig - 74) * 2.15);
-                                if (strength > 255) strength = 255;
-                                outVal = 255 - strength;
-                            }
-                        }
 
-                        byte bOut = (byte)outVal;
-                        buf[idx] = bOut;
-                        buf[idx + 1] = bOut;
-                        buf[idx + 2] = bOut;
-                        buf[idx + 3] = 255;
+                            byte bOut = (byte)outVal;
+                            buf[idx] = bOut;
+                            buf[idx + 1] = bOut;
+                            buf[idx + 2] = bOut;
+                            buf[idx + 3] = 255;
+                        }
                     }
+
+                    Marshal.Copy(buf, 0, data.Scan0, totalBytes);
+                }
+                finally
+                {
+                    dst.UnlockBits(data);
                 }
 
-                Marshal.Copy(buf, 0, data.Scan0, totalBytes);
+                return dst;
             }
-            finally
+            catch
             {
-                dst.UnlockBits(data);
+                dst.Dispose();
+                throw;
             }
-
-            return dst;
         }
 
         /// <summary>
@@ -991,135 +968,153 @@ namespace CloverEventWatcher
         {
             int w = src.Width;
             int h = src.Height;
-            var isolated = new Bitmap(w, h, PixelFormat.Format32bppArgb);
-
             var rect = new Rectangle(0, 0, w, h);
+
+            byte[] sBuf;
+            int srcStride;
             BitmapData srcData = src.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-            BitmapData dstData = isolated.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
             try
             {
-                int srcStride = srcData.Stride;
-                int dstStride = dstData.Stride;
-                byte[] sBuf = new byte[Math.Abs(srcStride) * h];
-                byte[] dBuf = new byte[Math.Abs(dstStride) * h];
+                srcStride = srcData.Stride;
+                sBuf = new byte[Math.Abs(srcStride) * h];
                 Marshal.Copy(srcData.Scan0, sBuf, 0, sBuf.Length);
-
-                byte[] luma = new byte[w * h];
-                byte[] maxCh = new byte[w * h];
-                byte[] satCh = new byte[w * h];
-                for (int y = 0; y < h; y++)
-                {
-                    int sRow = y * srcStride;
-                    int lRow = y * w;
-                    for (int x = 0; x < w; x++)
-                    {
-                        int idx = sRow + x * 4;
-                        byte b = sBuf[idx];
-                        byte g = sBuf[idx + 1];
-                        byte r = sBuf[idx + 2];
-                        byte mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
-                        byte mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                        luma[lRow + x] = (byte)((r * 30 + g * 59 + b * 11) / 100);
-                        maxCh[lRow + x] = mx;
-                        satCh[lRow + x] = (byte)(mx - mn);
-                    }
-                }
-
-                for (int y = 0; y < h; y++)
-                {
-                    int dRow = y * dstStride;
-                    int lRow = y * w;
-                    int yMin = y > 2 ? y - 2 : 0;
-                    int yMax = y + 2 < h ? y + 2 : h - 1;
-
-                    for (int x = 0; x < w; x++)
-                    {
-                        byte pL = luma[lRow + x];
-                        byte pM = maxCh[lRow + x];
-                        byte pS = satCh[lRow + x];
-                        byte minL = 255;
-                        byte minS = 255;
-
-                        int xMin = x > 2 ? x - 2 : 0;
-                        int xMax = x + 2 < w ? x + 2 : w - 1;
-                        for (int ny = yMin; ny <= yMax; ny++)
-                        {
-                            int nRow = ny * w;
-                            for (int nx = xMin; nx <= xMax; nx++)
-                            {
-                                byte vL = luma[nRow + nx];
-                                if (vL < minL) minL = vL;
-                                byte vS = satCh[nRow + nx];
-                                if (vS < minS) minS = vS;
-                            }
-                        }
-
-                        int outVal = 255;
-                        int peak = pM > pL ? pM : pL;
-                        int diffL = pL - minL;
-                        int diffM = pM - minL;
-                        // Case A1: Crisp dark 1px TextStroke outline (normal/medium res)
-                        // Wipes uniform orange walls, neon purple floors, and bright white stairs cleanly to white!
-                        if (minL <= 56)
-                        {
-                            if (diffL >= 32 || (pM >= 76 && diffM >= 36))
-                            {
-                                int strength = (int)((peak - minL - 24) * 3.15);
-                                if (strength < 0) strength = 0;
-                                if (strength > 255) strength = 255;
-                                outVal = 255 - strength;
-                            }
-                        }
-                        else if (minL <= 74)
-                        {
-                            // Case A2: Low-resolution anti-aliased gray TextStroke bordering bright/colored strokes
-                            if (diffL >= 42 || (pM >= 92 && diffM >= 46 && pS >= 34))
-                            {
-                                int strength = (int)((peak - minL - 30) * 3.0);
-                                if (strength < 0) strength = 0;
-                                if (strength > 255) strength = 255;
-                                outVal = 255 - strength;
-                            }
-                        }
-                        // Case B: Saturated colored event text (e.g. gold Spirit Rift / purple Devil Rift)
-                        // directly over low-saturation bright neutral sky/sand (never matches uniform colored walls!)
-                        if (outVal > 60 && pS >= 48 && minS <= 30 && (pS - minS) >= 36)
-                        {
-                            int strength = (int)((pS - minS - 28) * 2.85);
-                            if (strength > 255) strength = 255;
-                            int cand = 255 - strength;
-                            if (cand < outVal) outVal = cand;
-                        }
-
-                        int dIdx = dRow + x * 4;
-                        byte bo = (byte)outVal;
-                        dBuf[dIdx] = bo;
-                        dBuf[dIdx + 1] = bo;
-                        dBuf[dIdx + 2] = bo;
-                        dBuf[dIdx + 3] = 255;
-                    }
-                }
-
-                Marshal.Copy(dBuf, 0, dstData.Scan0, dBuf.Length);
             }
             finally
             {
                 src.UnlockBits(srcData);
-                isolated.UnlockBits(dstData);
             }
 
-            int dstW = (w * scale) + (pad * 2);
-            int dstH = (h * scale) + (pad * 2);
-            var upscaled = new Bitmap(dstW, dstH, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(upscaled))
+            using (var isolated = new Bitmap(w, h, PixelFormat.Format32bppArgb))
             {
-                g.Clear(Color.White);
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.DrawImage(isolated, pad, pad, w * scale, h * scale);
+                BitmapData dstData = isolated.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    int dstStride = dstData.Stride;
+                    byte[] dBuf = new byte[Math.Abs(dstStride) * h];
+
+                    byte[] luma = new byte[w * h];
+                    byte[] maxCh = new byte[w * h];
+                    byte[] satCh = new byte[w * h];
+                    for (int y = 0; y < h; y++)
+                    {
+                        int sRow = y * srcStride;
+                        int lRow = y * w;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int idx = sRow + x * 4;
+                            byte b = sBuf[idx];
+                            byte g = sBuf[idx + 1];
+                            byte r = sBuf[idx + 2];
+                            byte mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                            byte mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                            luma[lRow + x] = (byte)((r * 30 + g * 59 + b * 11) / 100);
+                            maxCh[lRow + x] = mx;
+                            satCh[lRow + x] = (byte)(mx - mn);
+                        }
+                    }
+
+                    for (int y = 0; y < h; y++)
+                    {
+                        int dRow = y * dstStride;
+                        int lRow = y * w;
+                        int yMin = y > 2 ? y - 2 : 0;
+                        int yMax = y + 2 < h ? y + 2 : h - 1;
+
+                        for (int x = 0; x < w; x++)
+                        {
+                            byte pL = luma[lRow + x];
+                            byte pM = maxCh[lRow + x];
+                            byte pS = satCh[lRow + x];
+                            byte minL = 255;
+                            byte minS = 255;
+
+                            int xMin = x > 2 ? x - 2 : 0;
+                            int xMax = x + 2 < w ? x + 2 : w - 1;
+                            for (int ny = yMin; ny <= yMax; ny++)
+                            {
+                                int nRow = ny * w;
+                                for (int nx = xMin; nx <= xMax; nx++)
+                                {
+                                    byte vL = luma[nRow + nx];
+                                    if (vL < minL) minL = vL;
+                                    byte vS = satCh[nRow + nx];
+                                    if (vS < minS) minS = vS;
+                                }
+                            }
+
+                            int outVal = 255;
+                            int peak = pM > pL ? pM : pL;
+                            int diffL = pL - minL;
+                            int diffM = pM - minL;
+                            // Case A1: Crisp dark 1px TextStroke outline (normal/medium res)
+                            // Wipes uniform orange walls, neon purple floors, and bright white stairs cleanly to white!
+                            if (minL <= 56)
+                            {
+                                if (diffL >= 32 || (pM >= 76 && diffM >= 36))
+                                {
+                                    int strength = (int)((peak - minL - 24) * 3.15);
+                                    if (strength < 0) strength = 0;
+                                    if (strength > 255) strength = 255;
+                                    outVal = 255 - strength;
+                                }
+                            }
+                            else if (minL <= 74)
+                            {
+                                // Case A2: Low-resolution anti-aliased gray TextStroke bordering bright/colored strokes
+                                if (diffL >= 42 || (pM >= 92 && diffM >= 46 && pS >= 34))
+                                {
+                                    int strength = (int)((peak - minL - 30) * 3.0);
+                                    if (strength < 0) strength = 0;
+                                    if (strength > 255) strength = 255;
+                                    outVal = 255 - strength;
+                                }
+                            }
+                            // Case B: Saturated colored event text (e.g. gold Spirit Rift / purple Devil Rift)
+                            // directly over low-saturation bright neutral sky/sand (never matches uniform colored walls!)
+                            if (outVal > 60 && pS >= 48 && minS <= 30 && (pS - minS) >= 36)
+                            {
+                                int strength = (int)((pS - minS - 28) * 2.85);
+                                if (strength > 255) strength = 255;
+                                int cand = 255 - strength;
+                                if (cand < outVal) outVal = cand;
+                            }
+
+                            int dIdx = dRow + x * 4;
+                            byte bo = (byte)outVal;
+                            dBuf[dIdx] = bo;
+                            dBuf[dIdx + 1] = bo;
+                            dBuf[dIdx + 2] = bo;
+                            dBuf[dIdx + 3] = 255;
+                        }
+                    }
+
+                    Marshal.Copy(dBuf, 0, dstData.Scan0, dBuf.Length);
+                }
+                finally
+                {
+                    isolated.UnlockBits(dstData);
+                }
+
+                int dstW = (w * scale) + (pad * 2);
+                int dstH = (h * scale) + (pad * 2);
+                var upscaled = new Bitmap(dstW, dstH, PixelFormat.Format32bppArgb);
+                try
+                {
+                    using (var g = Graphics.FromImage(upscaled))
+                    {
+                        g.Clear(Color.White);
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(isolated, pad, pad, w * scale, h * scale);
+                    }
+                    return upscaled;
+                }
+                catch
+                {
+                    upscaled.Dispose();
+                    throw;
+                }
             }
-            isolated.Dispose();
-            return upscaled;
         }
 
         /// <summary>
@@ -1441,16 +1436,16 @@ namespace CloverEventWatcher
                 using (var writer = new DataWriter(ras.GetOutputStreamAt(0)))
                 {
                     writer.WriteBytes(pngBytes);
-                    await AwaitOp(writer.StoreAsync());
-                    await AwaitOp(writer.FlushAsync());
+                    await AwaitOp(writer.StoreAsync()).ConfigureAwait(false);
+                    await AwaitOp(writer.FlushAsync()).ConfigureAwait(false);
                     writer.DetachStream();
                 }
 
                 ras.Seek(0);
-                var decoder = await AwaitOp(BitmapDecoder.CreateAsync(ras));
-                using (var sbmp = await AwaitOp(decoder.GetSoftwareBitmapAsync()))
+                var decoder = await AwaitOp(BitmapDecoder.CreateAsync(ras)).ConfigureAwait(false);
+                using (var sbmp = await AwaitOp(decoder.GetSoftwareBitmapAsync()).ConfigureAwait(false))
                 {
-                    var ocrResult = await AwaitOp(engine.RecognizeAsync(sbmp));
+                    var ocrResult = await AwaitOp(engine.RecognizeAsync(sbmp)).ConfigureAwait(false);
                     if (ocrResult != null && ocrResult.Lines != null)
                     {
                         double maxChatLeftMargin = Math.Max(44.0, rawCropWidth * 0.20);
@@ -1553,18 +1548,41 @@ namespace CloverEventWatcher
 
         private static Task<T> AwaitOp<T>(IAsyncOperation<T> op)
         {
-            if (op.Status == AsyncStatus.Completed)
-                return Task.FromResult(op.GetResults());
-
+            // Manual TaskCompletionSource bridge is required because zero-SDK csc.exe binds to
+            // System32\WinMetadata\Windows.Foundation.winmd instead of Windows.winmd (AsTask identity mismatch).
             var tcs = new TaskCompletionSource<T>();
+            if (op.Status == AsyncStatus.Completed)
+            {
+                try { tcs.TrySetResult(op.GetResults()); }
+                catch (Exception ex) { tcs.TrySetException(ex); }
+                return tcs.Task;
+            }
+            if (op.Status == AsyncStatus.Canceled)
+            {
+                tcs.TrySetCanceled();
+                return tcs.Task;
+            }
+            if (op.Status == AsyncStatus.Error)
+            {
+                tcs.TrySetException(op.ErrorCode ?? new Exception("WinRT async operation failed."));
+                return tcs.Task;
+            }
+
             op.Completed = (info, status) =>
             {
                 if (status == AsyncStatus.Completed)
-                    tcs.TrySetResult(info.GetResults());
+                {
+                    try { tcs.TrySetResult(info.GetResults()); }
+                    catch (Exception ex) { tcs.TrySetException(ex); }
+                }
                 else if (status == AsyncStatus.Canceled)
+                {
                     tcs.TrySetCanceled();
+                }
                 else
+                {
                     tcs.TrySetException(info.ErrorCode ?? new Exception("WinRT async operation failed."));
+                }
             };
             return tcs.Task;
         }

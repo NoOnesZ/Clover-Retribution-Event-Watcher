@@ -94,7 +94,8 @@ namespace CloverEventWatcher
         private const int MaxWebhookAttempts = 3;
         private const string UnknownPrefix = "unknown:";
         private static readonly Regex PrivateServerPattern = new Regex(@"\A[A-Za-z0-9_-]{0,128}\z");
-        private static readonly Regex SingleUserMention = new Regex(@"\A<@!?([1-9][0-9]{14,19})>\z");
+        private static readonly Regex UserMentionPattern = new Regex(@"<@!?([1-9][0-9]{14,21})>");
+        private static readonly Regex RoleMentionPattern = new Regex(@"<@&([1-9][0-9]{14,21})>");
         private const int LowerStreakThreshold = 5;
 
         public void ResetBaselines()
@@ -103,6 +104,7 @@ namespace CloverEventWatcher
             {
                 _pidStates.Clear();
                 _serverSentRecently.Clear();
+                _sentRecently.Clear();
             }
         }
 
@@ -200,7 +202,7 @@ namespace CloverEventWatcher
                             }
                             pidState.Keys[kv.Key] = state;
                         }
-                        RecordTimelineMemory(pidState, stitchedTimeline, timelineSigs, now);
+                        RecordTimelineMemory(pidState, timelineSigs, now);
                         initializedBaseline = true;
                         baselineEventCount = visibleOccurrences != null ? visibleOccurrences.Count : 0;
                         return toEmit;
@@ -259,7 +261,7 @@ namespace CloverEventWatcher
                         bool alreadyReportedUnderOtherName = !newest.Rule.IsCatchAll && tracked.VisibleCount == 0 &&
                             ResemblesRecent(body, pidState.Keys, now, unknown: true);
                         bool oldTimelineReplay = tracked.SeenWithinMemory(now) &&
-                            IsOldTimelineReplay(tracked, pidState, stitchedTimeline, timelineSigs, newest.TimelineIndex, newestPrevSig, newestNextSig, now);
+                            IsOldTimelineReplay(tracked, pidState, timelineSigs, newest.TimelineIndex, newestPrevSig, newestNextSig, now);
                         if (!recentReappearance && !alreadyReportedUnderOtherName && !oldTimelineReplay) toEmit.Add(newest);
                         tracked.VisibleCount = curCount;
                         tracked.LowerStreak = 0;
@@ -314,14 +316,14 @@ namespace CloverEventWatcher
                     }
                 }
                 foreach (string key in forgotten) pidState.Keys.Remove(key);
-                RecordTimelineMemory(pidState, stitchedTimeline, timelineSigs, now);
+                RecordTimelineMemory(pidState, timelineSigs, now);
             }
 
             toEmit.Sort((a, b) => a.TimelineIndex.CompareTo(b.TimelineIndex));
             return toEmit;
         }
 
-        internal static bool HasReadableChatMessages(List<string> rawTimeline, List<MatchedEvent> visibleOccurrences)
+        private static bool HasReadableChatMessages(List<string> rawTimeline, List<MatchedEvent> visibleOccurrences)
         {
             if (visibleOccurrences != null && visibleOccurrences.Count > 0)
                 return true;
@@ -463,7 +465,6 @@ namespace CloverEventWatcher
         private static bool IsOldTimelineReplay(
             KeyTrackState tracked,
             PidWatcherState pidState,
-            List<string> timeline,
             List<string> timelineSigs,
             int timelineIndex,
             string prevSig,
@@ -505,7 +506,7 @@ namespace CloverEventWatcher
             return false;
         }
 
-        private static void RecordTimelineMemory(PidWatcherState pidState, List<string> timeline, List<string> sigs, DateTime now)
+        private static void RecordTimelineMemory(PidWatcherState pidState, List<string> sigs, DateTime now)
         {
             var expired = new List<string>();
             foreach (var kv in pidState.SeenEventLines)
@@ -537,7 +538,7 @@ namespace CloverEventWatcher
         {
             try
             {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             }
             catch { }
 
@@ -553,7 +554,6 @@ namespace CloverEventWatcher
 
             lock (_dedupeLock)
             {
-                // Prune expired entries
                 var expired = new List<string>();
                 foreach (var kv in _sentRecently)
                 {
@@ -566,15 +566,11 @@ namespace CloverEventWatcher
                 DateTime lastSent;
                 if (_sentRecently.TryGetValue(fullKey, out lastSent) && (now - lastSent) <= DedupeCooldown)
                 {
-                    // Sliding cooldown: while the exact same old chat line is STILL sitting on screen
-                    // in a quiet server, keep refreshing the timestamp so it never re-sends 5 min later!
-                    _sentRecently[fullKey] = now;
+                    if (recordIfNew)
+                        _sentRecently[fullKey] = now;
                     return true;
                 }
 
-                // Fuzzy prefix/word-overlap dedupe for Catch-All ("unknown:...") events on the same PID
-                // Prevents partial OCR truncations (e.g. "whispers rise oneofth" vs "whispers rise oneofth band lord")
-                // from sending duplicate Discord webhooks within the cooldown!
                 const string unknownPrefix = "unknown:";
                 if (dedupeKey != null && dedupeKey.StartsWith(unknownPrefix, StringComparison.OrdinalIgnoreCase))
                 {
@@ -595,7 +591,8 @@ namespace CloverEventWatcher
                     }
                     if (matchedKey != null)
                     {
-                        _sentRecently[matchedKey] = now;
+                        if (recordIfNew)
+                            _sentRecently[matchedKey] = now;
                         return true;
                     }
                 }
@@ -727,7 +724,7 @@ namespace CloverEventWatcher
             return s;
         }
 
-        internal static bool TryNormalizePrivateServerCode(string raw, out string code)
+        private static bool TryNormalizePrivateServerCode(string raw, out string code)
         {
             code = (raw ?? "").Trim();
             return PrivateServerPattern.IsMatch(code);
@@ -739,10 +736,22 @@ namespace CloverEventWatcher
             payload["allowed_mentions"] = allowed;
             if (string.IsNullOrWhiteSpace(mention)) return;
             payload["content"] = mention;
-            if (mention.Equals("@everyone", StringComparison.OrdinalIgnoreCase) ||
-                mention.Equals("@here", StringComparison.OrdinalIgnoreCase)) allowed["parse"] = new[] { "everyone" };
-            var user = SingleUserMention.Match(mention);
-            if (user.Success) allowed["users"] = new[] { user.Groups[1].Value };
+
+            if (mention.IndexOf("@everyone", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                mention.IndexOf("@here", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                allowed["parse"] = new[] { "everyone" };
+            }
+
+            var users = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Match m in UserMentionPattern.Matches(mention))
+                users.Add(m.Groups[1].Value);
+            if (users.Count > 0) allowed["users"] = users.ToArray();
+
+            var roles = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Match m in RoleMentionPattern.Matches(mention))
+                roles.Add(m.Groups[1].Value);
+            if (roles.Count > 0) allowed["roles"] = roles.ToArray();
         }
 
         private static Dictionary<string, object> EmbedField(string name, string value, bool inline)
@@ -787,7 +796,7 @@ namespace CloverEventWatcher
 
             var payload = BuildEventPayload(pingText, ev, inst, server,
                 chatScreenshotPng != null && chatScreenshotPng.Length > 0, privateServerCode);
-            var sendRes = await PostPayloadAsync(webhookUrl, payload, chatScreenshotPng);
+            var sendRes = await PostPayloadAsync(webhookUrl, payload, chatScreenshotPng).ConfigureAwait(false);
             if (sendRes.Sent && !skipTimeDedupe)
                 IsDuplicateAndRecord(inst.ProcessId, ev.DedupeKey, recordIfNew: true);
             return sendRes;
@@ -812,7 +821,7 @@ namespace CloverEventWatcher
                 { "color", ev.Rule.EmbedColor },
                 { "timestamp", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") },
                 { "footer", new Dictionary<string, object> { { "text", string.Format(
-                    "{0} · PID {1} · {2} · Clover Event Detector", Truncate(inst.Label, 100), inst.ProcessId,
+                    "{0} · PID {1} · {2} · Clover Event Watcher", Truncate(inst.Label, 100), inst.ProcessId,
                     isPing ? "Priority" : "Normal") } } }
             };
 
@@ -829,7 +838,7 @@ namespace CloverEventWatcher
 
             var payload = new Dictionary<string, object>
             {
-                { "username", "Clover Event Detector" },
+                { "username", "Clover Event Watcher" },
                 { "embeds", new[] { embed } }
             };
             SetPayloadMention(payload, isPing ? NormalizePingText(pingText) : null);
@@ -868,7 +877,7 @@ namespace CloverEventWatcher
                     isCloverLibrary ? " (**Clover Library / AFK World**)" : "") },
                 { "color", isCloverLibrary ? 0xEF4444 : 0xF59E0B },
                 { "timestamp", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") },
-                { "footer", new Dictionary<string, object> { { "text", "RoMulti Log Tracker" } } }
+                { "footer", new Dictionary<string, object> { { "text", "Clover Event Watcher" } } }
             };
 
             var fields = new List<Dictionary<string, object>>();
@@ -876,12 +885,12 @@ namespace CloverEventWatcher
             if (fields.Count > 0) embed["fields"] = fields;
             var payload = new Dictionary<string, object>
             {
-                { "username", "RoMulti Scout" },
+                { "username", "Clover Event Watcher" },
                 { "embeds", new[] { embed } }
             };
             SetPayloadMention(payload, isCloverLibrary ? NormalizePingText(pingText) : null);
 
-            var sendRes = await PostPayloadAsync(webhookUrl, payload, null);
+            var sendRes = await PostPayloadAsync(webhookUrl, payload, null).ConfigureAwait(false);
             if (sendRes.Sent)
             {
                 IsDuplicateAndRecord(inst.ProcessId, key, recordIfNew: true);
@@ -898,11 +907,11 @@ namespace CloverEventWatcher
 
             var embed = new Dictionary<string, object>
             {
-                { "title", "RoMulti Event Watcher — Test Connected" },
+                { "title", "Clover Event Watcher — Test Connected" },
                 { "description", "Webhook connected successfully! Priority targets armed:\n- **Devil Rift** (`Something feels off...`) — PING\n- **Spirit Rift** (`strange energy feel toward kingdom`) — PING" },
                 { "color", 0x22C55E },
                 { "timestamp", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") },
-                { "footer", new Dictionary<string, object> { { "text", "RoMulti v2 — Clover Retribution Scout" } } }
+                { "footer", new Dictionary<string, object> { { "text", "Clover Event Watcher · RoMulti Extension" } } }
             };
 
             var fields = new List<Dictionary<string, object>>();
@@ -910,20 +919,20 @@ namespace CloverEventWatcher
             if (fields.Count > 0) embed["fields"] = fields;
             var payload = new Dictionary<string, object>
             {
-                { "username", "RoMulti Scout" },
+                { "username", "Clover Event Watcher" },
                 { "embeds", new[] { embed } }
             };
             SetPayloadMention(payload, NormalizePingText(pingText));
 
-            return await PostPayloadAsync(webhookUrl, payload, null);
+            return await PostPayloadAsync(webhookUrl, payload, null).ConfigureAwait(false);
         }
 
-        internal static bool ShouldRetryHttpStatus(int statusCode)
+        private static bool ShouldRetryHttpStatus(int statusCode)
         {
             return statusCode == 429 || (statusCode >= 500 && statusCode <= 599);
         }
 
-        internal static int ComputeRetryDelayMs(int attempt, TimeSpan? retryAfter)
+        private static int ComputeRetryDelayMs(int attempt, TimeSpan? retryAfter)
         {
             if (retryAfter.HasValue)
             {
@@ -1001,14 +1010,14 @@ namespace CloverEventWatcher
                             fileContent.Headers.ContentType = new MediaTypeHeaderValue("image/png");
                             form.Add(fileContent, "files[0]", "chat.png");
 
-                            response = await Http.PostAsync(targetUrl, form);
+                            response = await Http.PostAsync(targetUrl, form).ConfigureAwait(false);
                         }
                     }
                     else
                     {
                         using (var body = new StringContent(json, Encoding.UTF8, "application/json"))
                         {
-                            response = await Http.PostAsync(targetUrl, body);
+                            response = await Http.PostAsync(targetUrl, body).ConfigureAwait(false);
                         }
                     }
 
@@ -1024,7 +1033,7 @@ namespace CloverEventWatcher
                         }
 
                         int statusCode = (int)response.StatusCode;
-                        string respBody = await response.Content.ReadAsStringAsync();
+                        string respBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                         if (attempt < MaxWebhookAttempts && ShouldRetryHttpStatus(statusCode))
                         {
                             retryDelayMs = ComputeRetryDelayMs(attempt, ExtractRetryAfter(response));
@@ -1072,7 +1081,7 @@ namespace CloverEventWatcher
 
                 if (retryDelayMs >= 0)
                 {
-                    await Task.Delay(retryDelayMs);
+                    await Task.Delay(retryDelayMs).ConfigureAwait(false);
                 }
             }
 

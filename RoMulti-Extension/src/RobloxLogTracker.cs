@@ -14,8 +14,6 @@ namespace CloverEventWatcher
 
         public string PlaceId { get; set; }
         public string JobId { get; set; }
-        public string LogFileName { get; set; }
-        public DateTime LastJoinUtc { get; set; }
         public bool IsDisconnected { get; set; }
 
         public bool HasServer
@@ -35,6 +33,13 @@ namespace CloverEventWatcher
 
     public sealed class RobloxLogTracker
     {
+        private sealed class CachedLogParse
+        {
+            public long Length;
+            public DateTime LastWriteUtc;
+            public RobloxServerInfo Info;
+        }
+
         private static readonly Regex LogTimestampRegex = new Regex(
             @"_(\d{8}T\d{6}Z)_Player_",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -50,18 +55,19 @@ namespace CloverEventWatcher
         private readonly object _stateLock = new object();
         private readonly Dictionary<int, string> _pidToLogPath = new Dictionary<int, string>();
         private readonly Dictionary<int, string> _lastPlaceByPid = new Dictionary<int, string>();
+        private readonly Dictionary<string, CachedLogParse> _parseCache = new Dictionary<string, CachedLogParse>(StringComparer.OrdinalIgnoreCase);
 
-        public RobloxServerInfo GetServerInfoForInstance(int pid, DateTime processStartLocal, out string previousPlaceId, bool updateTrackedPlace = true)
+        public RobloxServerInfo GetServerInfoForInstance(int pid, DateTime processStartUtc, out string previousPlaceId, bool updateTrackedPlace = true)
         {
             previousPlaceId = null;
 
             string logPath;
             lock (_stateLock)
-                logPath = ResolveLogPath(pid, processStartLocal);
+                logPath = ResolveLogPath(pid, processStartUtc);
             if (string.IsNullOrEmpty(logPath) || !File.Exists(logPath))
                 return null;
 
-            var info = ParseLatestServerFromLog(logPath);
+            var info = ParseLatestServerFromLogCached(logPath);
             if (info == null || string.IsNullOrEmpty(info.PlaceId))
                 return info;
 
@@ -76,22 +82,43 @@ namespace CloverEventWatcher
             return info;
         }
 
+        public void CommitTrackedPlace(int pid, string placeId)
+        {
+            if (pid <= 0 || string.IsNullOrEmpty(placeId)) return;
+            lock (_stateLock)
+                _lastPlaceByPid[pid] = placeId;
+        }
+
+        public void ResetTrackedPlaces()
+        {
+            lock (_stateLock)
+                _lastPlaceByPid.Clear();
+        }
+
         public void PruneExitedPids(HashSet<int> activePids)
         {
             lock (_stateLock)
             {
+                var livePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (int pid in _pidToLogPath.Keys.Where(k => !activePids.Contains(k)).ToList())
                     _pidToLogPath.Remove(pid);
+                foreach (string p in _pidToLogPath.Values)
+                    livePaths.Add(p);
+                foreach (string stalePath in _parseCache.Keys.Where(k => !livePaths.Contains(k)).ToList())
+                    _parseCache.Remove(stalePath);
                 foreach (int pid in _lastPlaceByPid.Keys.Where(k => !activePids.Contains(k)).ToList())
                     _lastPlaceByPid.Remove(pid);
             }
         }
 
-        private string ResolveLogPath(int pid, DateTime processStartLocal)
+        private string ResolveLogPath(int pid, DateTime processStartUtc)
         {
             string cached;
             if (_pidToLogPath.TryGetValue(pid, out cached) && File.Exists(cached))
                 return cached;
+
+            if (processStartUtc == DateTime.MinValue)
+                return null;
 
             string logsDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -101,18 +128,18 @@ namespace CloverEventWatcher
             if (!Directory.Exists(logsDir))
                 return null;
 
-            DateTime startUtc = processStartLocal == DateTime.MinValue
-                ? DateTime.UtcNow
-                : processStartLocal.ToUniversalTime();
+            DateTime startUtc = processStartUtc.Kind == DateTimeKind.Utc
+                ? processStartUtc
+                : processStartUtc.ToUniversalTime();
 
             var usedPaths = new HashSet<string>(_pidToLogPath.Values, StringComparer.OrdinalIgnoreCase);
 
             string bestPath = null;
-            double bestDeltaSec = 90.0; // Allow up to 90s between process launch and log creation
+            double bestDeltaSec = 90.0;
 
             try
             {
-                var files = Directory.GetFiles(logsDir, "*_Player_*_last.log");
+                var files = Directory.GetFiles(logsDir, "*_Player_*.log");
                 foreach (string f in files)
                 {
                     if (usedPaths.Contains(f)) continue;
@@ -134,7 +161,10 @@ namespace CloverEventWatcher
                         continue;
                     }
 
-                    double delta = Math.Abs((logUtc - startUtc).TotalSeconds);
+                    double signedDelta = (logUtc - startUtc).TotalSeconds;
+                    // Reject logs created more than 5s before the process started
+                    if (signedDelta < -5.0) continue;
+                    double delta = Math.Abs(signedDelta);
                     if (delta < bestDeltaSec)
                     {
                         bestDeltaSec = delta;
@@ -151,6 +181,43 @@ namespace CloverEventWatcher
                 _pidToLogPath[pid] = bestPath;
 
             return bestPath;
+        }
+
+        private RobloxServerInfo ParseLatestServerFromLogCached(string logPath)
+        {
+            try
+            {
+                var fi = new FileInfo(logPath);
+                if (!fi.Exists) return null;
+                long len = fi.Length;
+                DateTime mtime = fi.LastWriteTimeUtc;
+
+                lock (_stateLock)
+                {
+                    CachedLogParse cached;
+                    if (_parseCache.TryGetValue(logPath, out cached) &&
+                        cached.Length == len && cached.LastWriteUtc == mtime)
+                    {
+                        return cached.Info;
+                    }
+                }
+
+                var parsed = ParseLatestServerFromLog(logPath);
+                lock (_stateLock)
+                {
+                    _parseCache[logPath] = new CachedLogParse
+                    {
+                        Length = len,
+                        LastWriteUtc = mtime,
+                        Info = parsed
+                    };
+                }
+                return parsed;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public static RobloxServerInfo ParseLatestServerFromLog(string logPath)
@@ -173,7 +240,7 @@ namespace CloverEventWatcher
                     var matches = JoiningGameRegex.Matches(tailText);
                     if (matches.Count == 0 && fs.Length > maxTail)
                     {
-                        // Fallback: read from beginning if player hasn't teleported in hours
+                        // Fallback: read from beginning if player hasn't teleported in hours (cached by file size/mtime)
                         fs.Seek(0, SeekOrigin.Begin);
                         using (var sr = new StreamReader(fs, Encoding.UTF8, true, 8192, leaveOpen: true))
                         {
@@ -184,7 +251,7 @@ namespace CloverEventWatcher
 
                     if (matches.Count == 0)
                     {
-                        return new RobloxServerInfo { LogFileName = Path.GetFileName(logPath) };
+                        return new RobloxServerInfo();
                     }
 
                     Match last = matches[matches.Count - 1];
@@ -192,9 +259,7 @@ namespace CloverEventWatcher
                     {
                         JobId = last.Groups[1].Value,
                         PlaceId = last.Groups[2].Value,
-                        IsDisconnected = ConnectionLostRegex.IsMatch(tailText, last.Index + last.Length),
-                        LogFileName = Path.GetFileName(logPath),
-                        LastJoinUtc = File.GetLastWriteTimeUtc(logPath)
+                        IsDisconnected = ConnectionLostRegex.IsMatch(tailText, last.Index + last.Length)
                     };
                 }
             }
@@ -205,4 +270,3 @@ namespace CloverEventWatcher
         }
     }
 }
-

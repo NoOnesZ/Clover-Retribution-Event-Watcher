@@ -35,9 +35,15 @@ namespace CloverEventWatcher
         private CheckBox _wakeAntiAfkCheck;
         private CheckBox _watchMainCheck;
         private ComboBox _captureTargetCombo;
+        private Button _testCapBtn;
+        private Button _wakeCapBtn;
         private Image _capturePreviewImage;
         private TextBlock _captureStatusText;
         private TextBox _captureOcrBox;
+        private bool _detached;
+        private readonly Action<string> _onActivityLogged;
+        private readonly Action<bool> _onWatcherStateChanged;
+        private readonly Action<IReadOnlyList<ExtensionInstanceSnapshot>> _onInstancesRefreshed;
 
         public CloverView(CloverExtension ext)
         {
@@ -49,9 +55,22 @@ namespace CloverEventWatcher
             RefreshInstancesFromExtension();
             UpdateWatcherVisual(_ext.IsWatcherRunning);
 
-            _ext.ActivityLogged += msg => Dispatcher.BeginInvoke((Action)(() => AddLogLine(msg)));
-            _ext.WatcherStateChanged += running => Dispatcher.BeginInvoke((Action)(() => UpdateWatcherVisual(running)));
-            _ext.InstancesRefreshed += _ => Dispatcher.BeginInvoke((Action)RefreshInstancesFromExtension);
+            _onActivityLogged = msg => Dispatcher.BeginInvoke((Action)(() => { if (!_detached) AddLogLine(msg, alreadyTimestamped: true); }));
+            _onWatcherStateChanged = running => Dispatcher.BeginInvoke((Action)(() => { if (!_detached) UpdateWatcherVisual(running); }));
+            _onInstancesRefreshed = _ => Dispatcher.BeginInvoke((Action)(() => { if (!_detached) RefreshInstancesFromExtension(); }));
+
+            _ext.ActivityLogged += _onActivityLogged;
+            _ext.WatcherStateChanged += _onWatcherStateChanged;
+            _ext.InstancesRefreshed += _onInstancesRefreshed;
+        }
+
+        internal void Detach()
+        {
+            if (_detached) return;
+            _detached = true;
+            _ext.ActivityLogged -= _onActivityLogged;
+            _ext.WatcherStateChanged -= _onWatcherStateChanged;
+            _ext.InstancesRefreshed -= _onInstancesRefreshed;
         }
 
         private void BuildUi()
@@ -173,14 +192,23 @@ namespace CloverEventWatcher
             testWhBtn.Margin = new Thickness(6, 0, 0, 0);
             testWhBtn.Click += async (s, e) =>
             {
-                SaveControlsToConfig();
                 testWhBtn.IsEnabled = false;
                 try
                 {
+                    SaveControlsToConfig();
                     var res = await _ext.TestWebhookAsync();
-                    AddLogLine(res.Sent ? "Discord test webhook sent OK." : ("Webhook test failed: " + res.Message));
+                    if (!_detached)
+                        AddLogLine(res.Sent ? "Discord test webhook sent OK." : ("Webhook test failed: " + res.Message));
                 }
-                finally { testWhBtn.IsEnabled = true; }
+                catch (Exception ex)
+                {
+                    if (!_detached)
+                        AddLogLine("Webhook test error: " + ex.Message);
+                }
+                finally
+                {
+                    if (!_detached) testWhBtn.IsEnabled = true;
+                }
             };
             Grid.SetColumn(testWhBtn, 1);
             whRow.Children.Add(testWhBtn);
@@ -248,16 +276,16 @@ namespace CloverEventWatcher
             Grid.SetColumn(_captureTargetCombo, 0);
             capRow.Children.Add(_captureTargetCombo);
 
-            var capBtn = MakeButton("Test Capture", _theme.BgSurface, _theme.TextPrimary, _theme.BorderSubtle);
-            capBtn.Margin = new Thickness(0, 0, 6, 0);
-            capBtn.Click += (s, e) => RunTestCapture(wakeFirst: false);
-            Grid.SetColumn(capBtn, 1);
-            capRow.Children.Add(capBtn);
+            _testCapBtn = MakeButton("Test Capture", _theme.BgSurface, _theme.TextPrimary, _theme.BorderSubtle);
+            _testCapBtn.Margin = new Thickness(0, 0, 6, 0);
+            _testCapBtn.Click += (s, e) => RunTestCapture(wakeFirst: false);
+            Grid.SetColumn(_testCapBtn, 1);
+            capRow.Children.Add(_testCapBtn);
 
-            var wakeCapBtn = MakeButton("Wake & Capture", _theme.TealBg, _theme.TealAccent, _theme.TealAccent);
-            wakeCapBtn.Click += (s, e) => RunTestCapture(wakeFirst: true);
-            Grid.SetColumn(wakeCapBtn, 2);
-            capRow.Children.Add(wakeCapBtn);
+            _wakeCapBtn = MakeButton("Wake & Capture", _theme.TealBg, _theme.TealAccent, _theme.TealAccent);
+            _wakeCapBtn.Click += (s, e) => RunTestCapture(wakeFirst: true);
+            Grid.SetColumn(_wakeCapBtn, 2);
+            capRow.Children.Add(_wakeCapBtn);
             capStack.Children.Add(capRow);
 
             _captureStatusText = new TextBlock
@@ -412,7 +440,7 @@ namespace CloverEventWatcher
 
         private void LoadConfigIntoControls()
         {
-            var cfg = _ext.Config;
+            var cfg = _ext.GetConfigSnapshot();
             _useSharedWebhookCheck.IsChecked = cfg.UseSharedRoMultiWebhook;
             _webhookBox.Text = cfg.WebhookUrl ?? "";
             _webhookBox.IsEnabled = !cfg.UseSharedRoMultiWebhook;
@@ -433,33 +461,50 @@ namespace CloverEventWatcher
 
         private void SaveControlsToConfig()
         {
-            var cfg = _ext.Config;
-            cfg.UseSharedRoMultiWebhook = _useSharedWebhookCheck.IsChecked == true;
-            cfg.WebhookUrl = (_webhookBox.Text ?? "").Trim();
-            cfg.PingText = string.IsNullOrWhiteSpace(_pingBox.Text) ? "@everyone" : _pingBox.Text.Trim();
-            cfg.PrivateServerCode = (_psCodeBox.Text ?? "").Trim();
-            cfg.ScanIntervalSeconds = ParseComboSeconds(_scanIntervalCombo, 3);
-            cfg.AutoPeekIntervalSeconds = ParseComboSeconds(_peekIntervalCombo, 45);
-            cfg.AutoPeekEnabled = _autoPeekCheck.IsChecked == true;
-            cfg.AttachScreenshot = _attachShotCheck.IsChecked == true;
-            cfg.AlertOnMapChange = _mapChangeCheck.IsChecked == true;
-            cfg.BackgroundChatHover = _bgHoverCheck.IsChecked == true;
-            cfg.WakeChatOnAntiAfk = _wakeAntiAfkCheck.IsChecked == true;
-            cfg.WatchMainToo = _watchMainCheck.IsChecked == true;
-            _ext.SaveConfig();
+            bool useShared = _useSharedWebhookCheck.IsChecked == true;
+            string webhook = (_webhookBox.Text ?? "").Trim();
+            string ping = string.IsNullOrWhiteSpace(_pingBox.Text) ? "@everyone" : _pingBox.Text.Trim();
+            string psCode = (_psCodeBox.Text ?? "").Trim();
+            int scanSec = ParseComboSeconds(_scanIntervalCombo, 3);
+            int peekSec = ParseComboSeconds(_peekIntervalCombo, 45);
+            bool autoPeek = _autoPeekCheck.IsChecked == true;
+            bool attachShot = _attachShotCheck.IsChecked == true;
+            bool mapChange = _mapChangeCheck.IsChecked == true;
+            bool bgHover = _bgHoverCheck.IsChecked == true;
+            bool wakeAntiAfk = _wakeAntiAfkCheck.IsChecked == true;
+            bool watchMain = _watchMainCheck.IsChecked == true;
+
+            _ext.UpdateAndSaveConfig(cfg =>
+            {
+                cfg.UseSharedRoMultiWebhook = useShared;
+                cfg.WebhookUrl = webhook;
+                cfg.PingText = ping;
+                cfg.PrivateServerCode = psCode;
+                cfg.ScanIntervalSeconds = scanSec;
+                cfg.AutoPeekIntervalSeconds = peekSec;
+                cfg.AutoPeekEnabled = autoPeek;
+                cfg.AttachScreenshot = attachShot;
+                cfg.AlertOnMapChange = mapChange;
+                cfg.BackgroundChatHover = bgHover;
+                cfg.WakeChatOnAntiAfk = wakeAntiAfk;
+                cfg.WatchMainToo = watchMain;
+            });
         }
 
         private void CycleRuleLevel(EventRule rule)
         {
-            var current = _ext.Config.GetEffectiveLevel(rule);
-            var next = current == EventAlertLevel.Ping
-                ? EventAlertLevel.Normal
-                : current == EventAlertLevel.Normal
-                    ? EventAlertLevel.Ignore
-                    : EventAlertLevel.Ping;
-            _ext.Config.SetLevel(rule.Id, next);
+            EventAlertLevel next = EventAlertLevel.Normal;
+            _ext.UpdateAndSaveConfig(cfg =>
+            {
+                var current = cfg.GetEffectiveLevel(rule);
+                next = current == EventAlertLevel.Ping
+                    ? EventAlertLevel.Normal
+                    : current == EventAlertLevel.Normal
+                        ? EventAlertLevel.Ignore
+                        : EventAlertLevel.Ping;
+                cfg.SetLevel(rule.Id, next);
+            });
             StyleRuleButton(rule.Id, next);
-            _ext.SaveConfig();
         }
 
         private void StyleRuleButton(string ruleId, EventAlertLevel level)
@@ -521,6 +566,7 @@ namespace CloverEventWatcher
             var list = _ext.GetLatestInstances();
             _captureTargetCombo.Items.Clear();
             int selIdx = 0;
+            bool picked = false;
             int idx = 0;
             foreach (var inst in list)
             {
@@ -531,8 +577,16 @@ namespace CloverEventWatcher
                     Tag = inst.ProcessId
                 };
                 _captureTargetCombo.Items.Add(item);
-                if (inst.ProcessId == prevPid || (prevPid <= 0 && inst.IsAfkSaver && selIdx == 0))
+                if (inst.ProcessId == prevPid)
+                {
                     selIdx = idx;
+                    picked = true;
+                }
+                else if (prevPid <= 0 && inst.IsAfkSaver && !picked)
+                {
+                    selIdx = idx;
+                    picked = true;
+                }
                 idx++;
             }
             if (_captureTargetCombo.Items.Count > 0)
@@ -547,30 +601,54 @@ namespace CloverEventWatcher
 
         private async void RunTestCapture(bool wakeFirst)
         {
-            int pid = GetSelectedCapturePid();
-            _captureStatusText.Text = "Capturing & running WinRT OCR...";
-            var preview = await _ext.TestCaptureAsync(pid, wakeFirst);
-            _captureStatusText.Text = preview.StatusText;
-            _captureOcrBox.Text = preview.OcrLines != null && preview.OcrLines.Count > 0
-                ? string.Join(Environment.NewLine, preview.OcrLines)
-                : "(no text detected)";
+            if (_detached || !_testCapBtn.IsEnabled) return;
+            _testCapBtn.IsEnabled = false;
+            _wakeCapBtn.IsEnabled = false;
+            try
+            {
+                int pid = GetSelectedCapturePid();
+                _captureStatusText.Text = "Capturing & running WinRT OCR...";
+                var preview = await _ext.TestCaptureAsync(pid, wakeFirst);
+                if (_detached) return;
 
-            if (preview.PreviewPng != null && preview.PreviewPng.Length > 0)
-            {
-                var bmp = new BitmapImage();
-                using (var ms = new MemoryStream(preview.PreviewPng))
+                _captureStatusText.Text = preview.StatusText;
+                _captureOcrBox.Text = preview.OcrLines != null && preview.OcrLines.Count > 0
+                    ? string.Join(Environment.NewLine, preview.OcrLines)
+                    : "(no text detected)";
+
+                if (preview.PreviewPng != null && preview.PreviewPng.Length > 0)
                 {
-                    bmp.BeginInit();
-                    bmp.CacheOption = BitmapCacheOption.OnLoad;
-                    bmp.StreamSource = ms;
-                    bmp.EndInit();
-                    bmp.Freeze();
+                    var bmp = new BitmapImage();
+                    using (var ms = new MemoryStream(preview.PreviewPng))
+                    {
+                        bmp.BeginInit();
+                        bmp.CacheOption = BitmapCacheOption.OnLoad;
+                        bmp.StreamSource = ms;
+                        bmp.EndInit();
+                        bmp.Freeze();
+                    }
+                    _capturePreviewImage.Source = bmp;
                 }
-                _capturePreviewImage.Source = bmp;
+                else
+                {
+                    _capturePreviewImage.Source = null;
+                }
             }
-            else
+            catch (Exception ex)
             {
-                _capturePreviewImage.Source = null;
+                if (!_detached)
+                {
+                    _captureStatusText.Text = "Capture error: " + ex.Message;
+                    AddLogLine("Capture error: " + ex.Message);
+                }
+            }
+            finally
+            {
+                if (!_detached)
+                {
+                    _testCapBtn.IsEnabled = true;
+                    _wakeCapBtn.IsEnabled = true;
+                }
             }
         }
 
@@ -591,9 +669,10 @@ namespace CloverEventWatcher
             LoadConfigIntoControls();
         }
 
-        private void AddLogLine(string line)
+        private void AddLogLine(string line, bool alreadyTimestamped = false)
         {
-            _logItems.Insert(0, line);
+            string entry = alreadyTimestamped ? line : ("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + line);
+            _logItems.Insert(0, entry);
             while (_logItems.Count > 80)
                 _logItems.RemoveAt(_logItems.Count - 1);
         }
@@ -689,7 +768,15 @@ namespace CloverEventWatcher
                     return;
                 }
             }
-            if (box.Items.Count > 0) box.SelectedIndex = 0;
+            if (!string.IsNullOrWhiteSpace(label))
+            {
+                box.Items.Add(label);
+                box.SelectedIndex = box.Items.Count - 1;
+            }
+            else if (box.Items.Count > 0)
+            {
+                box.SelectedIndex = 0;
+            }
         }
 
         private static int ParseComboSeconds(ComboBox box, int fallback)

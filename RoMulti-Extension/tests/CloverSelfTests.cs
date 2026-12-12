@@ -24,6 +24,11 @@ namespace CloverEventWatcher
             Run("CloverExtension uses physical GetSystemMetrics bounds and respects canContinue on viewport click", TestPhysicalDpiBoundsAndCanContinue);
             Run("CloverExtension feeds empty OCR frames into baseline grace so first real event emits", TestEmptyFramesFeedBaselineGrace);
             Run("CloverView header and controls fit cleanly inside 622px pane at 980px MinWidth", TestCloverViewFits622pxPane);
+            Run("CloverConfig preserves case-insensitive EventLevels across Load and isolates Clone", TestConfigCaseInsensitiveAndCloneIsolation);
+            Run("DiscordNotifier ResetBaselines clears sent cache and BuildEventPayload supports multi-user/role mentions", TestDiscordNotifierHardening);
+            Run("RobloxLogTracker parses join/disconnect lines and handles tracked place reset", TestRobloxLogTrackerParsingAndPlaces);
+            Run("NormalizeVirtualScreenPoint clamps out-of-range coordinates and CropEventBox guards wide DualAuto span", TestCoordinateClampAndEventBoxCrop);
+            Run("CloverView preserves non-preset scan intervals and detaches cleanly on Dispose", TestCloverViewCustomIntervalAndDetach);
             return _failures == 0 ? 0 : 1;
         }
 
@@ -277,6 +282,174 @@ namespace CloverEventWatcher
                     if (header.DesiredSize.Width > 622.5)
                         throw new InvalidOperationException("CloverView header desired width " + header.DesiredSize.Width + " exceeds 622px");
                     ext.Dispose();
+                }
+                catch (Exception ex) { uiErr = ex; }
+            });
+            th.SetApartmentState(System.Threading.ApartmentState.STA);
+            th.Start();
+            th.Join();
+            if (uiErr != null) throw uiErr;
+        }
+
+        private static void TestConfigCaseInsensitiveAndCloneIsolation()
+        {
+            string path = Path.Combine(_workRoot, "case-cfg-" + Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(path, "{\"ScanIntervalSeconds\":4,\"EventLevels\":{\"KHAMSIN\":\"Ping\"}}");
+            var loaded = CloverConfig.Load(path);
+            var khamsin = EventCatalog.Rules.First(r => r.Id == "khamsin");
+            Assert(loaded.GetEffectiveLevel(khamsin) == EventAlertLevel.Ping,
+                "Expected case-insensitive EventLevels lookup after Load");
+
+            var copy = loaded.Clone();
+            copy.SetLevel("khamsin", EventAlertLevel.Ignore);
+            Assert(loaded.GetEffectiveLevel(khamsin) == EventAlertLevel.Ping,
+                "Expected Clone() to isolate EventLevels dictionary");
+            Assert(copy.GetEffectiveLevel(khamsin) == EventAlertLevel.Ignore,
+                "Expected cloned EventLevels update to stick on copy");
+        }
+
+        private static void TestDiscordNotifierHardening()
+        {
+            var notifier = new DiscordNotifier();
+            Assert(!notifier.IsDuplicateAndRecord(4252, "devil_rift", recordIfNew: false), "Expected unrecorded key not dup");
+            Assert(!notifier.IsDuplicateAndRecord(4252, "devil_rift", recordIfNew: true), "Expected first record not dup");
+            Assert(notifier.IsDuplicateAndRecord(4252, "devil_rift", recordIfNew: false), "Expected recorded key dup");
+            notifier.ResetBaselines();
+            Assert(!notifier.IsDuplicateAndRecord(4252, "devil_rift", recordIfNew: false),
+                "Expected ResetBaselines() to clear _sentRecently");
+
+            var cfg = new CloverConfig();
+            var matched = EventCatalog.MatchLines(new[] { "Something feels off..." }, cfg).First();
+            var inst = new RoMulti.Extensions.ExtensionInstanceSnapshot { ProcessId = 777, Label = "Scout #1" };
+            var payload = DiscordNotifier.BuildEventPayload(
+                "<@12345678901234567> <@98765432109876543> <@&11112222333344445>",
+                matched, inst, null, attachImage: false, privateServerCode: "ps1");
+
+            Assert(string.Equals(payload["username"] as string, "Clover Event Watcher", StringComparison.Ordinal),
+                "Expected Clover Event Watcher branding");
+            var allowed = (Dictionary<string, object>)payload["allowed_mentions"];
+            var users = (string[])allowed["users"];
+            var roles = (string[])allowed["roles"];
+            Assert(users.Length == 2 && users.Contains("12345678901234567") && users.Contains("98765432109876543"),
+                "Expected both user mentions in allowed_mentions.users");
+            Assert(roles.Length == 1 && roles[0] == "11112222333344445",
+                "Expected role mention in allowed_mentions.roles");
+            var embeds = (Dictionary<string, object>[])payload["embeds"];
+            var footer = (Dictionary<string, object>)embeds[0]["footer"];
+            Assert(((string)footer["text"]).IndexOf("Clover Event Watcher", StringComparison.Ordinal) >= 0,
+                "Expected Clover Event Watcher in embed footer");
+        }
+
+        private static void TestRobloxLogTrackerParsingAndPlaces()
+        {
+            string logPath = Path.Combine(_workRoot, "roblox-test-" + Guid.NewGuid().ToString("N") + ".log");
+            File.WriteAllText(logPath,
+                "2026-12-13T01:00:00Z [FLog::Output] ! Joining game '11111111-2222-3333-4444-555555555555' place 14839995292 at 127.0.0.1\r\n");
+
+            var info = RobloxLogTracker.ParseLatestServerFromLog(logPath);
+            Assert(info != null && info.HasServer && info.PlaceId == "14839995292" &&
+                info.JobId == "11111111-2222-3333-4444-555555555555" &&
+                info.DirectJoinUri.Contains("14839995292"),
+                "Expected parsed PlaceId, JobId, and DirectJoinUri");
+
+            File.AppendAllText(logPath, "2026-12-13T01:05:00Z [FLog::Network] Connection lost\r\n");
+            var disconnected = RobloxLogTracker.ParseLatestServerFromLog(logPath);
+            Assert(disconnected != null && disconnected.IsDisconnected && !disconnected.HasServer,
+                "Expected Connection lost to mark IsDisconnected=true");
+
+            var tracker = new RobloxLogTracker();
+            tracker.CommitTrackedPlace(42, "14839995292");
+            tracker.ResetTrackedPlaces();
+        }
+
+        private static void TestCoordinateClampAndEventBoxCrop()
+        {
+            int nx, ny;
+            CloverExtension.NormalizeVirtualScreenPoint(-500, -200, 0, 0, 1920, 1080, out nx, out ny);
+            Assert(nx == 0 && ny == 0, "Expected negative out-of-range coords clamped to 0");
+            CloverExtension.NormalizeVirtualScreenPoint(9999, 9999, 0, 0, 1920, 1080, out nx, out ny);
+            Assert(nx == 65535 && ny == 65535, "Expected oversized coords clamped to 65535");
+
+            byte[] png;
+            using (var bmp = new System.Drawing.Bitmap(200, 400, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var ms = new MemoryStream())
+            {
+                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                png = ms.ToArray();
+            }
+
+            var cap = new ChatCaptureResult
+            {
+                Captured = true,
+                RawCropPng = png,
+                LineBoxes = new List<OcrLineBox>
+                {
+                    new OcrLineBox { PreviewMaxX = 160, PreviewTopY = 10, PreviewBottomY = 24 },
+                    new OcrLineBox { PreviewMaxX = 160, PreviewTopY = 300, PreviewBottomY = 314 }
+                }
+            };
+
+            byte[] wideSpan = ChatOcrEngine.CropEventBoxFromCapture(cap, new[] { 0, 1 });
+            Assert(object.ReferenceEquals(wideSpan, png),
+                "Expected >160px DualAuto multi-line span to fall back to RawCropPng");
+
+            byte[] tightCrop = ChatOcrEngine.CropEventBoxFromCapture(cap, new[] { 0 });
+            Assert(tightCrop != null && tightCrop.Length > 0 && !object.ReferenceEquals(tightCrop, png),
+                "Expected single tight line box to produce a cropped PNG");
+        }
+
+        private static void TestCloverViewCustomIntervalAndDetach()
+        {
+            Exception uiErr = null;
+            var th = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    var dir = Path.Combine(_workRoot, "view-interval-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllText(Path.Combine(dir, "clover-config.json"),
+                        "{\"ScanIntervalSeconds\":4,\"AutoPeekIntervalSeconds\":50}");
+
+                    var palette = new RoMulti.Extensions.ExtensionThemePalette
+                    {
+                        IsDark = true,
+                        BgCanvas = System.Windows.Media.Brushes.Black,
+                        BgSurface = System.Windows.Media.Brushes.Black,
+                        BgElevated = System.Windows.Media.Brushes.Black,
+                        BgHover = System.Windows.Media.Brushes.Gray,
+                        BorderSubtle = System.Windows.Media.Brushes.Gray,
+                        TextPrimary = System.Windows.Media.Brushes.White,
+                        TextSecondary = System.Windows.Media.Brushes.LightGray,
+                        AccentBlue = System.Windows.Media.Brushes.DodgerBlue,
+                        AccentBlueBg = System.Windows.Media.Brushes.Navy,
+                        TealAccent = System.Windows.Media.Brushes.Teal,
+                        TealBg = System.Windows.Media.Brushes.DarkSlateGray,
+                        StatusGreen = System.Windows.Media.Brushes.LimeGreen,
+                        StatusGreenBg = System.Windows.Media.Brushes.DarkGreen,
+                        StatusAmber = System.Windows.Media.Brushes.Gold,
+                        StatusAmberBg = System.Windows.Media.Brushes.DarkGoldenrod,
+                        StatusRed = System.Windows.Media.Brushes.Red,
+                        StatusRedBg = System.Windows.Media.Brushes.DarkRed
+                    };
+                    var host = new StubCloverHost(dir, palette);
+                    var ext = new CloverExtension();
+                    ext.Initialize(host);
+                    var view = (CloverView)ext.CreateView();
+                    // Trigger "Save Config" button so SelectComboValue + ParseComboSeconds round-trip runs
+                    var rootGrid = (System.Windows.Controls.Grid)view.Content;
+                    var header = (System.Windows.Controls.StackPanel)rootGrid.Children[0];
+                    var actionRow = (System.Windows.Controls.WrapPanel)header.Children[1];
+                    var saveBtn = (System.Windows.Controls.Button)actionRow.Children[1];
+                    saveBtn.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+
+                    var persisted = CloverConfig.Load(Path.Combine(dir, "clover-config.json"));
+                    Assert(persisted.ScanIntervalSeconds == 4 && persisted.AutoPeekIntervalSeconds == 50,
+                        "Expected custom intervals 4s / 50s preserved across Save Config, got " +
+                        persisted.ScanIntervalSeconds + "s / " + persisted.AutoPeekIntervalSeconds + "s");
+                    ext.Dispose();
+                    // Dispose again must be idempotent and Detach must prevent post-dispose UI crashes
+                    ext.Dispose();
+                    view.Detach();
                 }
                 catch (Exception ex) { uiErr = ex; }
             });

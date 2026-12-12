@@ -12,11 +12,9 @@ namespace CloverEventWatcher
 {
     public sealed class CloverCapturePreview
     {
-        public string AccountLabel { get; set; }
         public string StatusText { get; set; }
         public byte[] PreviewPng { get; set; }
         public List<string> OcrLines { get; set; }
-        public List<MatchedEvent> Matches { get; set; }
     }
 
     public sealed class CloverExtension : IRoMultiExtension
@@ -36,6 +34,7 @@ namespace CloverEventWatcher
 
         private List<ExtensionInstanceSnapshot> _latestInstances = new List<ExtensionInstanceSnapshot>();
         private Timer _scanTimer;
+        private int _activeTimerSeconds;
         private DateTime _nextAutoPeekUtc = DateTime.UtcNow.AddSeconds(15);
         private volatile bool _watcherRunning;
         private volatile bool _disposed;
@@ -47,7 +46,6 @@ namespace CloverEventWatcher
         public bool HasActiveBackgroundWork { get { return _watcherRunning; } }
 
         internal IRoMultiHost Host { get { return _host; } }
-        internal CloverConfig Config { get { return _config; } }
         internal bool IsWatcherRunning { get { return _watcherRunning; } }
 
         internal event Action<string> ActivityLogged;
@@ -58,7 +56,8 @@ namespace CloverEventWatcher
         {
             _host = host;
             _configPath = Path.Combine(host.ExtensionDataDir ?? ".", "clover-config.json");
-            _config = CloverConfig.Load(_configPath);
+            lock (_stateLock)
+                _config = CloverConfig.Load(_configPath);
 
             var initial = host.GetInstances();
             if (initial != null)
@@ -90,13 +89,41 @@ namespace CloverEventWatcher
             if (_disposed) return;
             _disposed = true;
             StopWatcher();
+            if (_view != null)
+            {
+                _view.Detach();
+                _view = null;
+            }
             if (_host != null)
             {
                 _host.InstancesUpdated -= OnHostInstancesUpdated;
                 _host.AntiAfkInstanceFocused -= OnHostAntiAfkInstanceFocused;
             }
-            // Note: _scanGate has no unmanaged WaitHandle allocated; avoid disposing it
-            // while ThreadPool timer callbacks may still be draining.
+        }
+
+        internal CloverConfig GetConfigSnapshot()
+        {
+            lock (_stateLock)
+                return _config.Clone();
+        }
+
+        internal void UpdateAndSaveConfig(Action<CloverConfig> mutator)
+        {
+            CloverConfig toSave;
+            int newInterval;
+            bool needTimerReset;
+            lock (_stateLock)
+            {
+                if (mutator != null) mutator(_config);
+                toSave = _config.Clone();
+                newInterval = Math.Max(2, Math.Min(60, _config.ScanIntervalSeconds));
+                needTimerReset = _watcherRunning && _activeTimerSeconds != newInterval;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_configPath))
+                toSave.Save(_configPath);
+            if (needTimerReset)
+                RestartScanTimer();
         }
 
         internal IReadOnlyList<ExtensionInstanceSnapshot> GetLatestInstances()
@@ -105,22 +132,14 @@ namespace CloverEventWatcher
                 return _latestInstances.ToList().AsReadOnly();
         }
 
-        internal string GetEffectiveWebhookUrl()
+        internal string GetEffectiveWebhookUrl(CloverConfig cfg)
         {
-            if (_config.UseSharedRoMultiWebhook && _host != null)
+            if (cfg.UseSharedRoMultiWebhook && _host != null)
             {
                 string shared = _host.GetSharedDiscordWebhookUrl();
                 if (!string.IsNullOrWhiteSpace(shared)) return shared.Trim();
             }
-            return (_config.WebhookUrl ?? "").Trim();
-        }
-
-        internal void SaveConfig()
-        {
-            if (!string.IsNullOrWhiteSpace(_configPath))
-                _config.Save(_configPath);
-            if (_watcherRunning)
-                RestartScanTimer();
+            return (cfg.WebhookUrl ?? "").Trim();
         }
 
         internal bool ImportLegacyConfig(string legacyPath, out string error)
@@ -134,8 +153,17 @@ namespace CloverEventWatcher
                     error = "Could not parse legacy romulti-config.json.";
                     return false;
                 }
-                _config = imported;
-                SaveConfig();
+                bool needTimerReset;
+                lock (_stateLock)
+                {
+                    _config = imported;
+                    int interval = Math.Max(2, Math.Min(60, _config.ScanIntervalSeconds));
+                    needTimerReset = _watcherRunning && _activeTimerSeconds != interval;
+                }
+                if (!string.IsNullOrWhiteSpace(_configPath))
+                    imported.Save(_configPath);
+                if (needTimerReset)
+                    RestartScanTimer();
                 EmitLog("Imported legacy Clover config successfully.");
                 return true;
             }
@@ -148,23 +176,36 @@ namespace CloverEventWatcher
 
         internal void StartWatcher()
         {
-            if (_disposed || _watcherRunning) return;
-            _watcherRunning = true;
+            int intervalSec;
+            lock (_stateLock)
+            {
+                if (_disposed || _watcherRunning) return;
+                _watcherRunning = true;
+                intervalSec = Math.Max(2, Math.Min(60, _config.ScanIntervalSeconds));
+            }
             _notifier.ResetBaselines();
+            _logTracker.ResetTrackedPlaces();
             _nextAutoPeekUtc = DateTime.UtcNow.AddSeconds(8);
             RestartScanTimer();
-            EmitLog("Event Watcher started (scan every " + _config.ScanIntervalSeconds + "s).");
+            EmitLog("Event Watcher started (scan every " + intervalSec + "s).");
             if (_host != null) _host.Log("OK", "Event Watcher started.");
             RaiseWatcherStateChanged(true);
         }
 
         internal void StopWatcher()
         {
-            if (!_watcherRunning && _scanTimer == null) return;
-            _watcherRunning = false;
-            var t = Interlocked.Exchange(ref _scanTimer, null);
-            if (t != null) t.Dispose();
-            if (!_disposed)
+            Timer toDispose;
+            bool wasRunning;
+            lock (_stateLock)
+            {
+                wasRunning = _watcherRunning;
+                _watcherRunning = false;
+                toDispose = _scanTimer;
+                _scanTimer = null;
+                _activeTimerSeconds = 0;
+            }
+            if (toDispose != null) toDispose.Dispose();
+            if (wasRunning && !_disposed)
             {
                 EmitLog("Event Watcher stopped.");
                 if (_host != null) _host.Log("INFO", "Event Watcher stopped.");
@@ -174,81 +215,89 @@ namespace CloverEventWatcher
 
         internal Task<DiscordSendResult> TestWebhookAsync()
         {
-            return _notifier.SendTestWebhookAsync(GetEffectiveWebhookUrl(), _config.PingText, _config.PrivateServerCode);
+            var cfg = GetConfigSnapshot();
+            return _notifier.SendTestWebhookAsync(GetEffectiveWebhookUrl(cfg), cfg.PingText, cfg.PrivateServerCode);
         }
 
-        internal async Task<CloverCapturePreview> TestCaptureAsync(int processId, bool wakeChatFirst)
+        internal Task<CloverCapturePreview> TestCaptureAsync(int processId, bool wakeChatFirst)
         {
-            var inst = GetLatestInstances().FirstOrDefault(x => x.ProcessId == processId);
-            if (inst == null || inst.WindowHandle == IntPtr.Zero)
+            return Task.Run(async () =>
             {
+                var cfg = GetConfigSnapshot();
+                var inst = GetLatestInstances().FirstOrDefault(x => x.ProcessId == processId);
+                if (inst == null || inst.WindowHandle == IntPtr.Zero)
+                {
+                    return new CloverCapturePreview
+                    {
+                        StatusText = "Select a running Roblox account with an open window first.",
+                        OcrLines = new List<string>()
+                    };
+                }
+
+                string prevPlace;
+                var server = _logTracker.GetServerInfoForInstance(inst.ProcessId, inst.StartTimeUtc, out prevPlace, updateTrackedPlace: false);
+                string placeId = (server != null && !string.IsNullOrEmpty(server.PlaceId)) ? server.PlaceId : inst.PlaceId;
+
+                ChatCaptureResult cap = null;
+                if (wakeChatFirst && _host != null && !inst.IsDocked)
+                {
+                    RawDualCrop rawCrop = null;
+                    try
+                    {
+                        _host.TryBorrowInstanceFocus(inst.ProcessId, "Clover Test Capture", 0, canContinue =>
+                        {
+                            rawCrop = WakeChatAndCaptureRaw(inst.WindowHandle, placeId, canContinue);
+                            return rawCrop != null && rawCrop.HasFrame;
+                        });
+                        if (rawCrop != null && rawCrop.HasFrame)
+                            cap = await ChatOcrEngine.RecognizeFromRawCropsAsync(rawCrop).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (rawCrop != null) rawCrop.Dispose();
+                    }
+                }
+
+                if (cap == null)
+                {
+                    cap = await ChatOcrEngine.CaptureAndReadWindowAsync(inst.WindowHandle, cfg.BackgroundChatHover, placeId).ConfigureAwait(false);
+                }
+
+                var matches = cap != null && cap.OcrLines != null
+                    ? EventCatalog.MatchLines(cap.OcrLines, cfg)
+                    : new List<MatchedEvent>();
+
+                string status = cap == null || !cap.Captured
+                    ? "Capture failed (" + (cap != null ? cap.DiagnosticNote : "no frame") + ")"
+                    : cap.LooksBlack
+                        ? "Frame looks black (window minimized or fully covered on single monitor)."
+                        : string.Format("Captured OK — {0} OCR line(s), {1} matched rule(s).", cap.OcrLines.Count, matches.Count);
+
                 return new CloverCapturePreview
                 {
-                    AccountLabel = "(none)",
-                    StatusText = "Select a running Roblox account with an open window first.",
-                    OcrLines = new List<string>(),
-                    Matches = new List<MatchedEvent>()
+                    StatusText = status,
+                    PreviewPng = cap != null ? cap.RawCropPng : null,
+                    OcrLines = cap != null ? cap.OcrLines : new List<string>()
                 };
-            }
-
-            string prevPlace;
-            var server = _logTracker.GetServerInfoForInstance(inst.ProcessId,
-                inst.StartTimeUtc == DateTime.MinValue ? DateTime.MinValue : inst.StartTimeUtc.ToLocalTime(),
-                out prevPlace, updateTrackedPlace: false);
-            string placeId = (server != null && !string.IsNullOrEmpty(server.PlaceId)) ? server.PlaceId : inst.PlaceId;
-
-            ChatCaptureResult cap = null;
-            if (wakeChatFirst && _host != null && !inst.IsDocked)
-            {
-                RawDualCrop rawCrop = null;
-                await Task.Run(() =>
-                {
-                    _host.TryBorrowInstanceFocus(inst.ProcessId, "Clover Test Capture", 0, canContinue =>
-                    {
-                        rawCrop = WakeChatAndCaptureRaw(inst.WindowHandle, placeId, canContinue);
-                        return rawCrop != null;
-                    });
-                });
-                if (rawCrop != null)
-                {
-                    using (rawCrop)
-                        cap = await ChatOcrEngine.RecognizeFromRawCropsAsync(rawCrop);
-                }
-            }
-
-            if (cap == null)
-            {
-                cap = await ChatOcrEngine.CaptureAndReadWindowAsync(inst.WindowHandle, _config.BackgroundChatHover, placeId);
-            }
-
-            var matches = cap != null && cap.OcrLines != null
-                ? EventCatalog.MatchLines(cap.OcrLines, _config)
-                : new List<MatchedEvent>();
-
-            string status = cap == null || !cap.Captured
-                ? "Capture failed (" + (cap != null ? cap.DiagnosticNote : "no frame") + ")"
-                : cap.LooksBlack
-                    ? "Frame looks black (window minimized or fully covered on single monitor)."
-                    : string.Format("Captured OK — {0} OCR line(s), {1} matched rule(s).", cap.OcrLines.Count, matches.Count);
-
-            return new CloverCapturePreview
-            {
-                AccountLabel = inst.Label,
-                StatusText = status,
-                PreviewPng = cap != null ? cap.RawCropPng : null,
-                OcrLines = cap != null ? cap.OcrLines : new List<string>(),
-                Matches = matches
-            };
+            });
         }
 
         private void RestartScanTimer()
         {
-            var old = Interlocked.Exchange(ref _scanTimer, null);
-            if (old != null) old.Dispose();
-            if (!_watcherRunning || _disposed) return;
-
-            int periodMs = Math.Max(2, Math.Min(60, _config.ScanIntervalSeconds)) * 1000;
-            _scanTimer = new Timer(_ => RunScanTickBackground(), null, 500, periodMs);
+            Timer oldTimer;
+            lock (_stateLock)
+            {
+                oldTimer = _scanTimer;
+                _scanTimer = null;
+                _activeTimerSeconds = 0;
+                if (_watcherRunning && !_disposed)
+                {
+                    int sec = Math.Max(2, Math.Min(60, _config.ScanIntervalSeconds));
+                    _activeTimerSeconds = sec;
+                    _scanTimer = new Timer(_ => RunScanTickBackground(), null, 500, sec * 1000);
+                }
+            }
+            if (oldTimer != null) oldTimer.Dispose();
         }
 
         private void OnHostInstancesUpdated(IReadOnlyList<ExtensionInstanceSnapshot> snapshot)
@@ -266,12 +315,13 @@ namespace CloverEventWatcher
 
         private void OnHostAntiAfkInstanceFocused(int pid, Func<bool> canContinue)
         {
-            if (!_watcherRunning || !_config.WakeChatOnAntiAfk || _disposed) return;
+            var cfg = GetConfigSnapshot();
+            if (!_watcherRunning || !cfg.WakeChatOnAntiAfk || _disposed) return;
             if (canContinue != null && !canContinue()) return;
 
             var inst = GetLatestInstances().FirstOrDefault(x => x.ProcessId == pid);
             if (inst == null || inst.WindowHandle == IntPtr.Zero) return;
-            if (!inst.IsAfkSaver && !_config.WatchMainToo) return;
+            if (!inst.IsAfkSaver && !cfg.WatchMainToo) return;
 
             SendWakeChatSlashEnter(canContinue);
             ClickNeutralViewport(inst.WindowHandle, canContinue);
@@ -314,60 +364,97 @@ namespace CloverEventWatcher
 
         private async Task ExecuteScanCycleAsync()
         {
+            var cfg = GetConfigSnapshot();
             var all = GetLatestInstances();
             var targets = all.Where(x =>
                 x != null &&
                 !x.IsDisconnected &&
                 x.WindowHandle != IntPtr.Zero &&
-                (x.IsAfkSaver || _config.WatchMainToo)).ToList();
+                (x.IsAfkSaver || cfg.WatchMainToo)).ToList();
 
             if (targets.Count == 0) return;
 
-            bool peekDue = _config.AutoPeekEnabled && DateTime.UtcNow >= _nextAutoPeekUtc;
+            // Verify real user idle ONCE for the entire Auto-Peek batch so Scout #1's synthetic
+            // SendInput never starves Scout #2+ inside the same cycle.
+            bool peekDue = cfg.AutoPeekEnabled && DateTime.UtcNow >= _nextAutoPeekUtc;
+            bool userIdleForPeekBatch = peekDue && _host != null && !_host.IsUserPhysicallyActive(15000);
             bool peekedAny = false;
-            string webhook = GetEffectiveWebhookUrl();
+            string webhook = GetEffectiveWebhookUrl(cfg);
 
             foreach (var inst in targets)
             {
                 if (!_watcherRunning || _disposed) return;
 
                 string prevPlaceId;
-                DateTime startLocal = inst.StartTimeUtc == DateTime.MinValue ? DateTime.MinValue : inst.StartTimeUtc.ToLocalTime();
-                var server = _logTracker.GetServerInfoForInstance(inst.ProcessId, startLocal, out prevPlaceId, updateTrackedPlace: true);
+                var server = _logTracker.GetServerInfoForInstance(inst.ProcessId, inst.StartTimeUtc, out prevPlaceId, updateTrackedPlace: false);
                 string placeId = (server != null && !string.IsNullOrEmpty(server.PlaceId)) ? server.PlaceId : inst.PlaceId;
 
-                if (_config.AlertOnMapChange && !string.IsNullOrEmpty(prevPlaceId) && server != null && !string.IsNullOrEmpty(server.PlaceId))
+                if (!string.IsNullOrEmpty(placeId))
                 {
-                    EmitLog(string.Format("{0} moved from Place {1} to {2}.", inst.Label, prevPlaceId, server.PlaceId));
-                    if (!string.IsNullOrEmpty(webhook))
+                    if (cfg.AlertOnMapChange && !string.IsNullOrEmpty(prevPlaceId) && !string.Equals(prevPlaceId, placeId, StringComparison.Ordinal))
                     {
-                        var mapRes = await _notifier.SendMapChangeAlertAsync(webhook, _config.PingText, inst, prevPlaceId, server, _config.PrivateServerCode).ConfigureAwait(false);
-                        if (mapRes.Sent && _host != null)
-                            _host.ShowNotification("Clover — Map Change", inst.Label + " moved to Place " + server.PlaceId, true);
+                        bool isLib = string.Equals(placeId, RobloxServerInfo.CloverLibraryPlaceId, StringComparison.Ordinal);
+                        string moveMsg = string.Format("{0} moved from Place {1} to {2}{3}.",
+                            inst.Label, prevPlaceId, placeId, isLib ? " (Clover Library)" : "");
+                        EmitLog(moveMsg);
+                        if (_host != null)
+                        {
+                            _host.Log("WARN", moveMsg);
+                            _host.ShowNotification("Clover — Map Change", moveMsg, true);
+                        }
+
+                        if (!string.IsNullOrEmpty(webhook))
+                        {
+                            var mapServer = server ?? new RobloxServerInfo { PlaceId = placeId };
+                            var mapRes = await _notifier.SendMapChangeAlertAsync(webhook, cfg.PingText, inst, prevPlaceId, mapServer, cfg.PrivateServerCode).ConfigureAwait(false);
+                            if (mapRes.Sent || mapRes.SkippedAsDuplicate)
+                                _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
+                            else
+                                EmitLog("Discord map-change error: " + mapRes.Message);
+                        }
+                        else
+                        {
+                            _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
+                        }
+                    }
+                    else
+                    {
+                        _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
                     }
                 }
 
+                // Skip OCR & Auto-Peek while a scout is sitting in Clover Library (AFK Lobby)
+                if (string.Equals(placeId, RobloxServerInfo.CloverLibraryPlaceId, StringComparison.Ordinal))
+                    continue;
+
                 ChatCaptureResult cap = null;
-                bool canPeekThis = peekDue && inst.IsAfkSaver && !inst.IsDocked && _host != null;
+                bool canPeekThis = userIdleForPeekBatch && inst.IsAfkSaver && !inst.IsDocked && _host != null;
                 if (canPeekThis)
                 {
                     RawDualCrop rawCrop = null;
-                    bool borrowed = _host.TryBorrowInstanceFocus(inst.ProcessId, "Clover AutoPeek", 15000, canContinue =>
+                    try
                     {
-                        rawCrop = WakeChatAndCaptureRaw(inst.WindowHandle, placeId, canContinue);
-                        return rawCrop != null;
-                    });
-                    if (borrowed && rawCrop != null)
-                    {
-                        peekedAny = true;
-                        using (rawCrop)
+                        bool borrowed = _host.TryBorrowInstanceFocus(inst.ProcessId, "Clover AutoPeek", 0, canContinue =>
+                        {
+                            rawCrop = WakeChatAndCaptureRaw(inst.WindowHandle, placeId, canContinue);
+                            return rawCrop != null && rawCrop.HasFrame;
+                        });
+                        if (borrowed && rawCrop != null && rawCrop.HasFrame)
+                        {
                             cap = await ChatOcrEngine.RecognizeFromRawCropsAsync(rawCrop).ConfigureAwait(false);
+                            if (cap != null && cap.Captured && !cap.LooksBlack)
+                                peekedAny = true;
+                        }
+                    }
+                    finally
+                    {
+                        if (rawCrop != null) rawCrop.Dispose();
                     }
                 }
 
                 if (cap == null)
                 {
-                    bool pokeHover = _config.BackgroundChatHover && !NativeMethods.IsIconic(inst.WindowHandle);
+                    bool pokeHover = cfg.BackgroundChatHover && !NativeMethods.IsIconic(inst.WindowHandle);
                     cap = await ChatOcrEngine.CaptureAndReadWindowAsync(inst.WindowHandle, pokeHover, placeId).ConfigureAwait(false);
                 }
 
@@ -375,11 +462,11 @@ namespace CloverEventWatcher
                     continue;
 
                 List<string> timeline;
-                var visible = EventCatalog.MatchAllOccurrences(cap.OcrLines, _config, out timeline);
+                var visible = EventCatalog.MatchAllOccurrences(cap.OcrLines, cfg, out timeline);
                 bool initBase;
                 int baseCount;
                 string jobId = server != null ? server.JobId : null;
-                bool waitForPeekBaseline = _config.AutoPeekEnabled && inst.IsAfkSaver && !inst.IsDocked;
+                bool waitForPeekBaseline = cfg.AutoPeekEnabled && inst.IsAfkSaver && !inst.IsDocked;
                 var newEvents = _notifier.FilterNewOccurrencesForPid(
                     inst.ProcessId, jobId, timeline, visible,
                     waitForAutoPeekBaseline: waitForPeekBaseline,
@@ -396,7 +483,7 @@ namespace CloverEventWatcher
                 {
                     if (ev.EffectiveLevel == EventAlertLevel.Ignore) continue;
                     if (!string.IsNullOrEmpty(jobId) &&
-                        _notifier.IsDuplicateOnSameServerAndRecord(jobId, ev.DedupeKey, inst.ProcessId, recordIfNew: true))
+                        _notifier.IsDuplicateOnSameServerAndRecord(jobId, ev.DedupeKey, inst.ProcessId, recordIfNew: false))
                         continue;
 
                     string lineSummary = string.Format("[{0}] {1} on {2}", ev.EffectiveLevel, ev.Rule.DisplayName, inst.Label);
@@ -409,20 +496,33 @@ namespace CloverEventWatcher
 
                     if (!string.IsNullOrEmpty(webhook))
                     {
-                        byte[] img = _config.AttachScreenshot ? cap.RawCropPng : null;
+                        byte[] img = cfg.AttachScreenshot
+                            ? ChatOcrEngine.CropEventBoxFromCapture(cap, ev.SourceLineIndices)
+                            : null;
                         var res = await _notifier.SendEventAlertAsync(
-                            webhook, _config.PingText, ev, inst, server, img,
-                            skipTimeDedupe: false,
-                            privateServerCode: _config.PrivateServerCode).ConfigureAwait(false);
-                        if (!res.Sent && !res.SkippedAsDuplicate)
+                            webhook, cfg.PingText, ev, inst, server, img,
+                            skipTimeDedupe: true,
+                            privateServerCode: cfg.PrivateServerCode).ConfigureAwait(false);
+                        if (res.Sent)
+                        {
+                            if (!string.IsNullOrEmpty(jobId))
+                                _notifier.IsDuplicateOnSameServerAndRecord(jobId, ev.DedupeKey, inst.ProcessId, recordIfNew: true);
+                        }
+                        else if (!res.SkippedAsDuplicate)
+                        {
                             EmitLog("Discord error: " + res.Message);
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(jobId))
+                    {
+                        _notifier.IsDuplicateOnSameServerAndRecord(jobId, ev.DedupeKey, inst.ProcessId, recordIfNew: true);
                     }
                 }
             }
 
             if (peekDue)
             {
-                _nextAutoPeekUtc = DateTime.UtcNow.AddSeconds(peekedAny ? _config.AutoPeekIntervalSeconds : 20);
+                _nextAutoPeekUtc = DateTime.UtcNow.AddSeconds(peekedAny ? cfg.AutoPeekIntervalSeconds : 20);
             }
         }
 
@@ -441,8 +541,16 @@ namespace CloverEventWatcher
             SendWakeChatSlashEnter(canContinue);
             if (!SleepGuarded(140, canContinue)) return null;
             var crop = ChatOcrEngine.CaptureRawCropsSync(hwnd, placeId);
-            ClickNeutralViewport(hwnd, canContinue);
-            return crop;
+            try
+            {
+                ClickNeutralViewport(hwnd, canContinue);
+                return crop;
+            }
+            catch
+            {
+                if (crop != null) crop.Dispose();
+                throw;
+            }
         }
 
         private static void WiggleHoverAt(int x, int y, Func<bool> canContinue)
@@ -473,7 +581,17 @@ namespace CloverEventWatcher
             int h = r.Bottom - r.Top;
             if (w < 100 || h < 100) return false;
             if (canContinue != null && !canContinue()) return false;
-            MoveAbsolute(r.Left + (int)(w * 0.62), r.Top + (int)(h * 0.46));
+
+            int targetX = r.Left + (int)(w * 0.62);
+            int targetY = r.Top + (int)(h * 0.46);
+            MoveAbsolute(targetX, targetY);
+            if (!SleepGuarded(15, canContinue)) return false;
+
+            NativeMethods.POINT actual;
+            if (!NativeMethods.GetCursorPos(out actual) ||
+                Math.Abs(actual.X - targetX) > 2 || Math.Abs(actual.Y - targetY) > 2)
+                return false;
+
             if (canContinue != null && !canContinue()) return false;
             var inputs = new[]
             {
@@ -495,8 +613,10 @@ namespace CloverEventWatcher
         {
             int w = Math.Max(1, vWidth);
             int h = Math.Max(1, vHeight);
-            nx = (int)(((2L * (x - vLeft) + 1) * 32768) / w);
-            ny = (int)(((2L * (y - vTop) + 1) * 32768) / h);
+            long rawX = ((2L * (x - vLeft) + 1) * 32768) / w;
+            long rawY = ((2L * (y - vTop) + 1) * 32768) / h;
+            nx = (int)Math.Max(0, Math.Min(65535, rawX));
+            ny = (int)Math.Max(0, Math.Min(65535, rawY));
         }
 
         private static void MoveAbsolute(int x, int y)

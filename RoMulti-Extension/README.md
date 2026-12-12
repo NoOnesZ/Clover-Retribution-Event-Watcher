@@ -3,7 +3,7 @@
 Official standalone **Clover Retribution Event Watcher** add-on for **RoMulti v1.5.0+**.
 
 ## Features
-- Built-in Windows WinRT 2-Pass Color Isolation OCR (no Python / Tesseract / external APIs).
+- Built-in Windows WinRT Multi-Pass Color-Isolation OCR (no Python / Tesseract / external APIs).
 - DualAuto capture (1st Kingdom bottom-left chat + Jungle top-left chat).
 - 30+ Clover Retribution event rules with per-rule `PING` / `Normal` / `Ignore` cycling.
 - Discord Rich Embed alerts with optional chat crop screenshot, Place ID / Job ID / Join URI, Private Server code, and Clover Library map-change alerts.
