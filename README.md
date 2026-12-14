@@ -1,8 +1,8 @@
 ﻿# Clover Retribution Event Watcher
 
-Event Watcher membaca chat Clover Retribution dengan OCR dan mengirim notifikasi event baru ke Discord.
+An OCR-based Event Watcher that reads Clover Retribution in-game chat and sends new event notifications to Discord.
 
-- **[RoMulti Extension (Windows)](RoMulti-Extension/README.md)** — Add-on resmi untuk **RoMulti v1.5.0+**. Install langsung dari tab **Extensions → + Add** di RoMulti dengan menempel link repo ini (https://github.com/NoOnesZ/Clover-Retribution-Event-Watcher).
-- **[Android](Android/README.md)** — Aplikasi Android 8.0+ untuk memantau layar & mengirim alert Discord.
+- **[RoMulti Extension (Windows)](RoMulti-Extension/README.md)** — Official add-on for **RoMulti v1.5.0+**. Install directly from RoMulti's **Extensions → + Add** tab by pasting this repository link (`https://github.com/NoOnesZ/Clover-Retribution-Event-Watcher`).
+- **[Android](Android/README.md)** — Android 8.0+ app for monitoring the screen and sending Discord alerts.
 
-Pengaturan disimpan secara lokal di perangkat masing-masing (di folder data extension %LocalAppData%\RoMulti\Extensions\clover-event-watcher\data\ untuk Windows dan preferensi aplikasi untuk Android).
+Settings are stored locally on each device (inside `%LocalAppData%\RoMulti\Extensions\clover-event-watcher\data\` for Windows, and app preferences for Android).
