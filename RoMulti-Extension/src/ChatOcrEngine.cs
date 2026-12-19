@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Windows.Foundation;
@@ -260,8 +261,15 @@ namespace CloverEventWatcher
 
             var merged = new List<string>(allPositioned.Count);
             var boxes = new List<OcrLineBox>(allPositioned.Count);
+            PositionedOcrLine previous = null;
             foreach (var p in allPositioned)
             {
+                if (previous != null && p.CenterY - previous.CenterY > Math.Max(90, 4.5 * Math.Max(previous.LineHeight, p.LineHeight)))
+                {
+                    merged.Add("");
+                    boxes.Add(new OcrLineBox()); // Preserve screenshot source indices.
+                }
+                previous = p;
                 merged.Add(p.Text);
                 string section = null;
                 if (!string.IsNullOrEmpty(p.SourceTag))
@@ -377,6 +385,56 @@ namespace CloverEventWatcher
             }
         }
 
+        // Each watcher PID has its own one-frame cache. Keep only unfinished
+        // tagged prefixes and require a longer read at the same physical row.
+        internal sealed class RowMemory
+        {
+            private sealed class Prefix
+            {
+                public string Body, Section;
+                public double Top;
+            }
+
+            private List<Prefix> _rows = new List<Prefix>();
+            private string _job;
+            private DateTime _last;
+
+            internal void Recover(ChatCaptureResult cap, string job, DateTime now)
+            {
+                var next = new List<Prefix>();
+                bool recent = _job == job && now > _last && (now - _last).TotalSeconds <= 8;
+                for (int i = 0; i < cap.OcrLines.Count && i < cap.LineBoxes.Count; i++)
+                {
+                    var box = cap.LineBoxes[i];
+                    string text = cap.OcrLines[i];
+                    if (string.IsNullOrEmpty(box.CropSection) || string.IsNullOrWhiteSpace(text)) continue;
+                    if (text.StartsWith("[Event] ") && text.Length <= 100 && ".!?".IndexOf(text[text.Length - 1]) < 0)
+                    {
+                        string key = EventCatalog.BroadcastBodyKey(text);
+                        if (key.Length >= 10 && key.Contains(" ") && EventCatalog.RowEvidence(text) == EventCatalog.TaggedRead)
+                            next.Add(new Prefix { Body = key, Section = box.CropSection, Top = box.PreviewTopY });
+                    }
+                    else if (recent && _rows.Count != 0 && !EventCatalog.IsReadableChatMessageLine(text))
+                    {
+                        string key = EventCatalog.BroadcastBodyKey(text);
+                        foreach (var old in _rows)
+                        {
+                            if (old.Section != box.CropSection || Math.Abs(old.Top - box.PreviewTopY) > 5 ||
+                                !key.StartsWith(old.Body + " ", StringComparison.Ordinal)) continue;
+                            string restored = "[Event] " + text;
+                            string evidence = EventCatalog.RowEvidence(restored);
+                            if (evidence.Length > 0 && evidence != EventCatalog.BlockedRead && evidence != EventCatalog.TaggedRead)
+                                cap.OcrLines[i] = restored;
+                            break;
+                        }
+                    }
+                }
+                _rows = next;
+                _job = job;
+                _last = now;
+            }
+        }
+
         internal sealed class PositionedOcrLine
         {
             public double CenterY;
@@ -387,12 +445,26 @@ namespace CloverEventWatcher
             public double PreviewBottomY;
             public string Text;
             public string SourceTag;
+            private string _evidence;
+            public string Evidence { get { return _evidence ?? (_evidence = EventCatalog.RowEvidence(Text)); } }
+            public List<PositionedOcrLine> Reads;
+            public IEnumerable<PositionedOcrLine> Candidates
+            {
+                get { return Reads ?? Enumerable.Repeat(this, 1); }
+            }
+
+            public PositionedOcrLine WithReads(List<PositionedOcrLine> reads)
+            {
+                var copy = (PositionedOcrLine)MemberwiseClone();
+                copy.Reads = reads;
+                return copy;
+            }
         }
 
         private static int ComputeAdaptiveScale(int cropWidth, int cropHeight, int pad)
         {
             if (cropWidth <= 0 || cropHeight <= 0) return 3;
-            int desired = (cropWidth < 340 || cropHeight < 170) ? 4 : 3;
+            int desired = ((cropWidth < 520 && cropHeight < 340) || cropWidth < 340 || cropHeight < 170) ? 4 : 3;
             int maxEdge = Math.Max(cropWidth, cropHeight);
             while (desired > 2 && (maxEdge * desired) + (pad * 2) > 2600)
                 desired--;
@@ -449,10 +521,8 @@ namespace CloverEventWatcher
             // Only runs when outlined purple event pixels exist in the crop (< 0.4ms check when absent).
             // Wipes cyan [Tips] above/below, green [System], white chat, and neon purple floors cleanly
             // to pure white so "[Event] Something feels off..." stays razor-sharp even at 60% low-res!
-            int priorityScale = Math.Max(scale, 5);
-            while (priorityScale > 2 && (Math.Max(rawCrop.Width, rawCrop.Height) * priorityScale) + (pad * 2) > 2600)
-                priorityScale--;
-            using (var purplePass = IsolatePurpleEventText(rawCrop, priorityScale, pad))
+            int priorityScale;
+            using (var purplePass = IsolatePurpleEventText(rawCrop, out priorityScale, pad))
             {
                 if (purplePass != null)
                 {
@@ -464,7 +534,7 @@ namespace CloverEventWatcher
             // Pass 4 (Priority Accent — Yellow Spirit Rift/Light Wisp + Green Wind Wisp + Red Blood Wisp/Leak):
             // Conditional: returns null immediately if < 20 outlined accent pixels exist (0 extra OCR calls on idle frames).
             // Wipes cyan [Tips], purple lines (e.g. Mammoth immediately above yellow Spirit Rift), and uniform walls cleanly!
-            using (var accentPass = IsolatePriorityAccentText(rawCrop, priorityScale, pad))
+            using (var accentPass = IsolatePriorityAccentText(rawCrop, out priorityScale, pad))
             {
                 if (accentPass != null)
                 {
@@ -503,10 +573,11 @@ namespace CloverEventWatcher
                 // and overlapping horizontal X-span. Absorb all overlapped split fragments when a cleaner pass
                 // reads the full row intact so split rows never produce duplicate occurrences.
                 var matchedIndices = new List<int>();
-                int bestExistingScore = int.MinValue;
                 for (int i = 0; i < target.Count; i++)
                 {
                     var ex = target[i];
+                    // A discarded fragment from this pass must not prevent the full
+                    // row in another pass from absorbing a second fragment.
                     if (ex.SourceTag == inc.SourceTag) continue;
 
                     double lineH = Math.Max(ex.LineHeight, inc.LineHeight);
@@ -518,21 +589,33 @@ namespace CloverEventWatcher
                     if (!xOverlap) continue;
 
                     matchedIndices.Add(i);
-                    int s = ScoreOcrQuality(ex.Text);
-                    if (s > bestExistingScore) bestExistingScore = s;
                 }
 
                 if (matchedIndices.Count == 0)
                 {
                     target.Add(inc);
                 }
-                else if (ScoreOcrQuality(inc.Text) > bestExistingScore)
+                else
                 {
-                    target[matchedIndices[0]] = inc;
+                    var rows = matchedIndices.SelectMany(i => target[i].Candidates).Concat(inc.Candidates).ToList();
+                    var winner = rows.OrderByDescending(row => VoteScore(row, rows)).First();
+                    if (matchedIndices.Count > 1 && !inc.Candidates.Contains(winner)) continue;
+                    target[matchedIndices[0]] = winner.WithReads(rows);
                     for (int m = matchedIndices.Count - 1; m >= 1; m--)
                         target.RemoveAt(matchedIndices[m]);
                 }
             }
+        }
+
+        private static int VoteScore(PositionedOcrLine row, List<PositionedOcrLine> rows)
+        {
+            int score = Math.Min(200, Math.Max(-100, ScoreOcrQuality(row.Text)));
+            string key = row.Evidence;
+            if (key == EventCatalog.BlockedRead) return score + 10000;
+            if (key == EventCatalog.TaggedRead) return score + 100;
+            if (key.Length == 0) return score;
+            int support = rows.Where(r => r.Evidence == key).Select(r => r.SourceTag).Distinct().Count();
+            return score + 500 + 400 * (support - 1);
         }
 
         private static int ScoreOcrQuality(string text)
@@ -1208,8 +1291,9 @@ namespace CloverEventWatcher
         /// even when downscaled to tiny 6px low-res fonts. Returns null immediately if no outlined purple
         /// text is present, adding zero OCR latency on normal frames.
         /// </summary>
-        private static Bitmap IsolatePurpleEventText(Bitmap src, int scale, int pad)
+        private static Bitmap IsolatePurpleEventText(Bitmap src, out int scale, int pad)
         {
+            scale = 1;
             int w = src.Width;
             int h = src.Height;
 
@@ -1258,7 +1342,7 @@ namespace CloverEventWatcher
             using (var isolated = new Bitmap(w, h, PixelFormat.Format32bppArgb))
             {
                 BitmapData dstData = isolated.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-                int outlinedPurple = 0;
+                int[] ink = new int[w];
                 try
                 {
                     int dstStride = dstData.Stride;
@@ -1293,7 +1377,7 @@ namespace CloverEventWatcher
                                     int str = (int)((sig - 15) * 3.3);
                                     if (str > 255) str = 255;
                                     outVal = 255 - str;
-                                    if (outVal < 180) outlinedPurple++;
+                                    if (outVal < 180) ink[x]++;
                                 }
                             }
 
@@ -1312,28 +1396,7 @@ namespace CloverEventWatcher
                     isolated.UnlockBits(dstData);
                 }
 
-                if (outlinedPurple < 20)
-                    return null;
-
-                int dstW = (w * scale) + (pad * 2);
-                int dstH = (h * scale) + (pad * 2);
-                var upscaled = new Bitmap(dstW, dstH, PixelFormat.Format32bppArgb);
-                try
-                {
-                    using (var g = Graphics.FromImage(upscaled))
-                    {
-                        g.Clear(Color.White);
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        g.DrawImage(isolated, pad, pad, w * scale, h * scale);
-                    }
-                    return upscaled;
-                }
-                catch
-                {
-                    upscaled.Dispose();
-                    throw;
-                }
+                return ScaleColorMask(isolated, ink, pad, out scale);
             }
         }
 
@@ -1344,8 +1407,9 @@ namespace CloverEventWatcher
         /// to pure white. Returns null immediately if fewer than 20 outlined accent pixels exist so
         /// normal frames incur zero extra OCR latency.
         /// </summary>
-        private static Bitmap IsolatePriorityAccentText(Bitmap src, int scale, int pad)
+        private static Bitmap IsolatePriorityAccentText(Bitmap src, out int scale, int pad)
         {
+            scale = 1;
             int w = src.Width;
             int h = src.Height;
 
@@ -1413,7 +1477,7 @@ namespace CloverEventWatcher
             using (var isolated = new Bitmap(w, h, PixelFormat.Format32bppArgb))
             {
                 BitmapData dstData = isolated.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-                int outlinedAccent = 0;
+                int[] ink = new int[w];
                 try
                 {
                     int dstStride = dstData.Stride;
@@ -1449,7 +1513,7 @@ namespace CloverEventWatcher
                                     if (str < 0) str = 0;
                                     if (str > 255) str = 255;
                                     outVal = 255 - str;
-                                    if (outVal < 180) outlinedAccent++;
+                                    if (outVal < 180) ink[x]++;
                                 }
                             }
 
@@ -1468,28 +1532,48 @@ namespace CloverEventWatcher
                     isolated.UnlockBits(dstData);
                 }
 
-                if (outlinedAccent < 20)
-                    return null;
+                return ScaleColorMask(isolated, ink, pad, out scale);
+            }
+        }
 
-                int dstW = (w * scale) + (pad * 2);
-                int dstH = (h * scale) + (pad * 2);
-                var upscaled = new Bitmap(dstW, dstH, PixelFormat.Format32bppArgb);
-                try
+        internal static int ColorWidth(int[] ink)
+        {
+            int right = -1, total = 0;
+            for (int x = 0; x < ink.Length; x++)
+            {
+                if (ink[x] == 0) continue;
+                if (right < 0 && x > Math.Max(56, ink.Length / 4)) return 0;
+                if (right >= 0 && x - right > Math.Max(56, ink.Length / 10)) break;
+                right = x;
+                total += ink[x];
+            }
+            return total < 20 ? 0 : Math.Min(ink.Length, Math.Max(ink.Length / 2, right + 32));
+        }
+
+        private static Bitmap ScaleColorMask(Bitmap isolated, int[] ink, int pad, out int scale)
+        {
+            int width = ColorWidth(ink);
+            int height = isolated.Height;
+            scale = 5;
+            if (width == 0) return null;
+            while (scale > 1 && Math.Max(width, height) * scale + pad * 2 > 2600) scale--;
+            var upscaled = new Bitmap(width * scale + pad * 2, height * scale + pad * 2, PixelFormat.Format32bppArgb);
+            try
+            {
+                using (var g = Graphics.FromImage(upscaled))
                 {
-                    using (var g = Graphics.FromImage(upscaled))
-                    {
-                        g.Clear(Color.White);
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        g.DrawImage(isolated, pad, pad, w * scale, h * scale);
-                    }
-                    return upscaled;
+                    g.Clear(Color.White);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(isolated, new Rectangle(pad, pad, width * scale, height * scale),
+                        new Rectangle(0, 0, width, height), GraphicsUnit.Pixel);
                 }
-                catch
-                {
-                    upscaled.Dispose();
-                    throw;
-                }
+                return upscaled;
+            }
+            catch
+            {
+                upscaled.Dispose();
+                throw;
             }
         }
 

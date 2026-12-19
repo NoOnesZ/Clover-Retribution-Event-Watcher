@@ -127,12 +127,6 @@ final class AndroidOcrPipeline {
         int cropH = rawCrop.getHeight();
         int scale = OcrTextCore.computeUpscaleFactor(cropW, cropH);
         int pad = OcrTextCore.PAD_PX;
-        int priorityScale = Math.max(scale, 5);
-        int maxEdge = Math.max(cropW, cropH);
-        while (priorityScale > 2 && (maxEdge * priorityScale) + (pad * 2) > OcrTextCore.MAX_UPSCALED_EDGE) {
-            priorityScale--;
-        }
-
         int[] rawPixels = new int[cropW * cropH];
         rawCrop.getPixels(rawPixels, 0, cropW, 0, 0, cropW, cropH);
 
@@ -143,17 +137,21 @@ final class AndroidOcrPipeline {
         try {
             cleanPass = buildCleanUpscaled(rawCrop, rawPixels, scale, pad);
             isolatedPass = buildUpscaledFromPixels(
-                OcrTextCore.isolateOutlinedChatPixels(rawPixels, cropW, cropH), cropW, cropH, scale, pad);
+                OcrTextCore.isolateOutlinedChatPixels(rawPixels, cropW, cropH), cropW, cropH, scale, pad, cropW);
             int[] purplePixels = OcrTextCore.isolatePurpleEventPixels(rawPixels, cropW, cropH);
-            if (purplePixels != null) {
-                purplePass = buildUpscaledFromPixels(purplePixels, cropW, cropH, priorityScale, pad);
+            int purpleW = OcrTextCore.colorWidth(purplePixels, cropW, cropH);
+            int purpleScale = OcrTextCore.colorScale(purpleW, cropH);
+            if (purpleW > 0) {
+                purplePass = buildUpscaledFromPixels(purplePixels, purpleW, cropH, purpleScale, pad, cropW);
             }
             int[] accentPixels = OcrTextCore.isolatePriorityAccentPixels(rawPixels, cropW, cropH);
-            if (accentPixels != null) {
-                accentPass = buildUpscaledFromPixels(accentPixels, cropW, cropH, priorityScale, pad);
+            int accentW = OcrTextCore.colorWidth(accentPixels, cropW, cropH);
+            int accentScale = OcrTextCore.colorScale(accentW, cropH);
+            if (accentW > 0) {
+                accentPass = buildUpscaledFromPixels(accentPixels, accentW, cropH, accentScale, pad, cropW);
             }
             return new BandPasses(cleanPass, isolatedPass, purplePass, accentPass,
-                scale, priorityScale, priorityScale, pad, cropW, originY, bandTag);
+                scale, purpleScale, accentScale, pad, cropW, originY, bandTag);
         } catch (RuntimeException | Error failure) {
             if (cleanPass != null && !cleanPass.isRecycled()) cleanPass.recycle();
             if (isolatedPass != null && !isolatedPass.isRecycled()) isolatedPass.recycle();
@@ -201,11 +199,11 @@ final class AndroidOcrPipeline {
         }
     }
 
-    private static Bitmap buildUpscaledFromPixels(int[] isoPixels, int w, int h, int scale, int pad) {
+    private static Bitmap buildUpscaledFromPixels(int[] isoPixels, int w, int h, int scale, int pad, int stride) {
         Bitmap isolated = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Bitmap upscaled = null;
         try {
-            isolated.setPixels(isoPixels, 0, w, 0, 0, w, h);
+            isolated.setPixels(isoPixels, 0, stride, 0, 0, w, h);
             int dstW = (w * scale) + (pad * 2);
             int dstH = (h * scale) + (pad * 2);
             upscaled = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);

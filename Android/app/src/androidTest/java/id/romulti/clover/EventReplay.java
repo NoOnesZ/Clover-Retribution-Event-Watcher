@@ -17,6 +17,7 @@ final class EventReplay {
 
     static void verify() {
         verifyCatalogTypos();
+        verifyLowResolutionBroadcasts();
         verifyStarBroadcasts();
         verifyLongStars();
         verifyMutedGiantDemon();
@@ -414,6 +415,49 @@ final class EventReplay {
                 || !typoTags.events.get(1).rule.id.equals("leak_event")) {
             throw new AssertionError("Low-res tag typos or noise filter failed: " + typoTags.events.size());
         }
+    }
+
+    private static void verifyLowResolutionBroadcasts() {
+        String blood = "[Event] A bleed wisp has appeared across the grasslands";
+        String rumor = "[Event] Someb\u014ddy hl might not survive to";
+        String[][] samples = {
+            { "blood_wisp", blood },
+            { "blood_wisp", "A bleed wisp has appeared across the grasslands" },
+            { "blood_wisp", "[Event] A b1eed wi5p has appeared across the grasslands" },
+            { "blood_wisp", "[Event] Ableedwisp has appeared across the grasslands" },
+            { "devil_rumors", rumor },
+            { "devil_rumors", "[Event] Somebo\u0308dy hl might not survive to" },
+            { "devil_rumors", "[Event] Someb dy hl might not survive to" },
+            { "warlord", "[Event] The Warl\u00f3rd of the Grasslands approaches" },
+            { "unknown_event", "[Event] A blue wisp has appeared across the grasslands" },
+            { "unknown_event", "[Event] The traveler might not survive tonight" },
+            { "", "Player123: A bleed wisp has appeared across the grasslands" },
+            { "", "[Tips] A bleed wisp has appeared across the grasslands" },
+            { "", "[Event] A bleed wisp has vanished across the grasslands" }
+        };
+        StringBuilder errors = new StringBuilder();
+        for (String[] sample : samples) {
+            List<EventMatcher.Detection> events = EventMatcher.scan(Arrays.asList(sample[1]), true).events;
+            String actual = events.size() == 1 ? events.get(0).rule.id : events.isEmpty() ? "" : "multiple";
+            if (!actual.equals(sample[0])) errors.append(sample[1]).append(" expected ")
+                .append(sample[0]).append(" got ").append(actual).append('\n');
+        }
+        if (errors.length() != 0) throw new AssertionError(errors.toString());
+        if (!EventMatcher.scan(Arrays.asList(rumor), false).events.isEmpty())
+            throw new AssertionError("Common-event filter leaked a rumor through the unknown fallback");
+        EventHistory h = new EventHistory();
+        expect(h, 0, "", TIP);
+        expect(h, 3, "blood_wisp", TIP, blood);
+        expect(h, 6, "", TIP, "[Event] A blood wisp has appeared across the grasslands");
+        expect(h, 9, "devil_rumors", TIP, "[Event] Someb\u00f6dy hl might", "not survive to");
+        expect(h, 12, "", TIP, rumor);
+        expect(h, 15, "", TIP, rumor);
+        expect(h, 18, "light_wisp", TIP, rumor, "[Event] A light wisp has appeared across the grasslands");
+        EventHistory split = new EventHistory();
+        expect(split, 0, "", TIP);
+        expect(split, 3, "devil_rumors", "[Event]", "Somebody hl might not survive to");
+        expect(split, 6, "", "[Event]", "Player123: Somebody might not survive to tell");
+        expect(split, 9, "", "[Event]", "", "Somebody hl might not survive to");
     }
 
     private static void verifyCatalogTypos() {

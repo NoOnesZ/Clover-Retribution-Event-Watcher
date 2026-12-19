@@ -102,13 +102,12 @@ final class EventHistory {
             Track track, List<String> timeline, int timelineIndex, String prevSig, String nextSig, long now) {
         if (timeline == null || timelineIndex < 0 || timelineIndex >= timeline.size()) return false;
 
-        // Rule M1: An already-seen event reappearing ABOVE an already-seen chat message
-        // (a non-tip event/leak from an earlier scan, OR any line already present on the immediately
-        // preceding scan) is physically an OLD chat history row, never a brand-new spawn.
+        // Only non-generic rows can prove that a message is a scroll replay.
         for (int below = timelineIndex + 1; below < timeline.size(); below++) {
             String belowSig = timeline.get(below);
             if (belowSig == null || belowSig.length() < 12) continue;
-            if (!isGenericTipOrSystem(belowSig) && isInSeenEventLines(belowSig, now)) return true;
+            if (isGenericTipOrSystem(belowSig)) continue;
+            if (isInSeenEventLines(belowSig, now)) return true;
             if (isInLastScan(belowSig)) return true;
         }
 
@@ -120,7 +119,7 @@ final class EventHistory {
                 && sameNeighbor(anchor.prevSig, prevSig);
             boolean nextMatch = !nextSig.isEmpty() && !anchor.nextSig.isEmpty()
                 && sameNeighbor(anchor.nextSig, nextSig);
-            if (prevMatch && nextMatch) return true;
+            if (prevMatch && nextMatch && (!isGenericTipOrSystem(prevSig) || !isGenericTipOrSystem(nextSig))) return true;
             if (prevMatch && !isGenericTipOrSystem(prevSig) && (anchor.nextSig.isEmpty() || nextMatch)) {
                 return true;
             }
@@ -137,8 +136,8 @@ final class EventHistory {
         if (timeline == null) return;
         for (String sig : timeline) {
             if (sig == null || sig.length() < 12) continue;
-            lastScanLineSigs.add(sig);
             if (!isGenericTipOrSystem(sig)) {
+                lastScanLineSigs.add(sig);
                 seenEventLines.put(sig, now);
             }
         }
@@ -174,7 +173,8 @@ final class EventHistory {
     }
 
     private static boolean isGenericTipOrSystem(String sig) {
-        return sig.isEmpty()
+        return sig.isEmpty() || EventMatcher.isTipFragment(sig) || sig.equals("tips") || sig.equals("tip") || sig.equals("system")
+            || sig.equals("clover system") || sig.startsWith("server ") || sig.startsWith("global ")
             || sig.startsWith("tips ") || sig.startsWith("tip ")
             || sig.startsWith("system ") || sig.startsWith("clover system ")
             || sig.contains("to chat click") || sig.contains("unlock chat")

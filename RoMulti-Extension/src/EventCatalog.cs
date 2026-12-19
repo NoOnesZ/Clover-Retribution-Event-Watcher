@@ -211,7 +211,6 @@ namespace CloverEventWatcher
                 {
                     new[] { "something", "feels", "off" },
                     new[] { "something", "feels" },
-                    new[] { "something", "off" },
                     new[] { "devil", "rift" },
                     new[] { "devil", "portal" }
                 }
@@ -684,6 +683,10 @@ namespace CloverEventWatcher
 
         private static readonly Regex NonAlphaNumRegex = new Regex(@"[^a-z0-9\s]", RegexOptions.Compiled);
         private static readonly Regex MultiSpaceRegex = new Regex(@"\s+", RegexOptions.Compiled);
+        private static readonly Regex DamagedTag = new Regex(@"^\s*\[\s*(?:vent|eent|evnt|evet|even)\s*\]\s*", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex Marks = new Regex(@"\p{M}+", RegexOptions.Compiled);
+        private static readonly Regex BloodOpening = new Regex(@"^((?:event |leak )?)(?:a ?|the ?)?b[li1][o0e3]{2}d ?(?:w|vv)[i1l][s5]p(?= |has|appear|$)", RegexOptions.Compiled);
+        private static readonly Regex RumorOpening = new Regex(@"^((?:event )?)s[o0](?:m|rn)[e3]b ?[o0]? ?dy\b(?=.*\bmight not survive\b)", RegexOptions.Compiled);
         private static readonly Regex EventTagRegex = new Regex(@"(^|\s)(?:[\[\(\.:',;\|]\s*(?:[ectfk][vw][ec](?:nt|ni|nf|nl|n7|m|rn)|l[e3][a4o]k|leek)|(?:e[vw]e(?:nt|ni|nf|nl|n7|m|rn)|l[e3][a4o]k|leek))([o0l]?\s*[\]\)\|':]|[o0l](?=\s)|(?=\s+[A-Za-z]))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex ExplicitLeakTagRegex = new Regex(@"^\s*(?:[\[\(\.:',;\|]\s*(?:l[e3][a4o]k|leek)(?:[o0l]?\s*[\]\)\|':]|(?=\s+[A-Za-z]))|(?:l[e3][a4o]k|leek)[o0l]?\s*[\]\)\|'])", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex NonEventPrefixRegex = new Regex(@"^\s*[\[\(\.:',;\|]?\s*(tips?|system|clover\s+system|raid)(\s*[\]\)\|':]|(?=\s+[A-Za-z]))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -797,17 +800,16 @@ namespace CloverEventWatcher
             return false;
         }
 
+        internal static bool IsTipFragment(string norm)
+        {
+            return !string.IsNullOrEmpty(norm) && NonEventTipPhrases.Any(norm.Contains);
+        }
+
         private static bool IsNonEventTipOrSystem(string raw, string norm)
         {
             if (!string.IsNullOrEmpty(raw) && NonEventPrefixRegex.IsMatch(raw))
                 return true;
-            if (string.IsNullOrEmpty(norm)) return false;
-            foreach (string phrase in NonEventTipPhrases)
-            {
-                if (norm.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-            }
-            return false;
+            return IsTipFragment(norm);
         }
 
         private static bool IsHudOrHotbarLine(string raw, string norm)
@@ -831,8 +833,10 @@ namespace CloverEventWatcher
         private static bool IsPlayerChatLine(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return false;
-            if (EventTagRegex.IsMatch(raw) || NonEventPrefixRegex.IsMatch(raw)) return false;
-            return PlayerChatPrefixRegex.IsMatch(raw);
+            if (NonEventPrefixRegex.IsMatch(raw)) return false;
+            if (!PlayerChatPrefixRegex.IsMatch(raw)) return false;
+            var tag = EventTagRegex.Match(raw);
+            return raw.StartsWith("[") || !tag.Success || tag.Index != 0;
         }
 
         private static bool EndsWithCompleteBroadcastPhrase(string norm)
@@ -853,8 +857,12 @@ namespace CloverEventWatcher
         {
             if (string.IsNullOrWhiteSpace(line)) return string.Empty;
             string s = line.ToLowerInvariant();
+            if (s.Any(c => c > 127)) s = Marks.Replace(s.Normalize(NormalizationForm.FormD), "");
             s = NonAlphaNumRegex.Replace(s, " ");
             s = MultiSpaceRegex.Replace(s, " ").Trim();
+            s = BloodOpening.Replace(s, "${1}blood wisp ").Trim();
+            s = RumorOpening.Replace(s, "${1}somebody");
+            s = MultiSpaceRegex.Replace(s, " ");
             return s;
         }
 
@@ -966,6 +974,9 @@ namespace CloverEventWatcher
 
         private static bool IsReadableCatchAllEvent(string cleanedLine, string afterTag, string norm)
         {
+            // A clipped auxiliary may precede "vanished" or "been defeated".
+            if (norm.EndsWith(" has") || norm.EndsWith(" have") || norm.EndsWith(" was") || norm.EndsWith(" been"))
+                return false;
             if (string.IsNullOrWhiteSpace(afterTag) || afterTag.Length < 22)
                 return false;
             if (IsNonEventTipOrSystem(cleanedLine, norm) || IsHudOrHotbarLine(cleanedLine, norm))
@@ -996,6 +1007,7 @@ namespace CloverEventWatcher
             {
                 string trimmed = tok.Trim('[', ']', '(', ')', '.', ',', ';', ':', '!', '?', '\'', '"', '-', '\u2014');
                 if (trimmed.Length == 0) continue;
+                if (Regex.IsMatch(trimmed, @"^[A-Za-z]+[0-9][A-Za-z0-9]*[0-9]")) return false;
                 totalTokens++;
 
                 if (trimmed.Length == 1 && (trimmed == "a" || trimmed == "A" || trimmed == "I"))
@@ -1044,36 +1056,46 @@ namespace CloverEventWatcher
             stitchedTimeline = new List<string>();
             if (ocrLines == null) return results;
 
-            // Step 1: Stitch at most ONE wrapped continuation line onto a preceding [Event]/[Leak]/[Tips]/[System] line
+            // Step 1: Join up to five rows, respecting blank bands and message boundaries
             // while NEVER gluing hotbar/HUD text, [Tips]/[System] lines, player chat, or a second separate event!
             var stitchedMessages = new List<string>();
             var stitchedContinuations = new List<int>();
             var stitchedSourceIndices = new List<List<int>>();
 
+            var repaired = new HashSet<int>();
+            var breaks = new HashSet<int>();
             int origIdx = -1;
             foreach (string rawInput in ocrLines)
             {
                 origIdx++;
-                if (string.IsNullOrWhiteSpace(rawInput)) continue;
+                if (string.IsNullOrWhiteSpace(rawInput)) { breaks.Add(stitchedMessages.Count); continue; }
                 string line = rawInput.Trim();
+                var broken = DamagedTag.Match(line);
+                if (broken.Success && !PlayerChatPrefixRegex.IsMatch(line))
+                {
+                    string body = line.Substring(broken.Length);
+                    repaired.Add(stitchedMessages.Count);
+                    line = NonEventPrefixRegex.IsMatch(body) || PlayerChatPrefixRegex.IsMatch(body)
+                        ? body : "[Event] " + body;
+                }
                 string lineNorm = NormalizeForMatch(line);
                 bool startsNewTag = AnyChatTagStartRegex.IsMatch(line) || EventTagRegex.IsMatch(line);
                 bool isTipOrHudOrPlayer = IsNonEventTipOrSystem(line, lineNorm) || IsHudOrHotbarLine(line, lineNorm) || IsPlayerChatLine(line);
 
-                if (!startsNewTag && !isTipOrHudOrPlayer && stitchedMessages.Count > 0)
+                if (!startsNewTag && !isTipOrHudOrPlayer && stitchedMessages.Count > 0 && !breaks.Contains(stitchedMessages.Count))
                 {
                     int prevIdx = stitchedMessages.Count - 1;
                     string prev = stitchedMessages[prevIdx];
                     string prevNorm = NormalizeForMatch(prev);
                     bool prevIsNonEvent = NonEventPrefixRegex.IsMatch(prev);
-                    int maxCont = 2; // Allow up to 2 continuation lines so 3-line wrapped despawns on narrow windows stay intact
+                    const int maxCont = 4;
 
                     bool prevEndsWithClauseSep = prev.TrimEnd().EndsWith(",") || prev.TrimEnd().EndsWith(";");
                     bool prevComplete = EndsWithTerminalPunctuation(prev) ||
                         (!prevEndsWithClauseSep && EndsWithCompleteBroadcastPhrase(prevNorm) && !IsDespawnOrEndMessage(lineNorm));
                     if ((AnyChatTagStartRegex.IsMatch(prev) || EventTagRegex.IsMatch(prev)) &&
                         stitchedContinuations[prevIdx] < maxCont &&
-                        prev.Length < 130 &&
+                        prev.Length < 280 &&
                         !prevComplete)
                     {
                         EventRule lineRule = string.IsNullOrEmpty(lineNorm) ? null : FindNamedRule(lineNorm, tagged: false);
@@ -1174,7 +1196,7 @@ namespace CloverEventWatcher
             for (int i = 0; i + 1 < stitchedMessages.Count; i++)
             {
                 if (consumedIndices.Contains(i) || consumedIndices.Contains(i + 1)) continue;
-                if (AnyChatTagStartRegex.IsMatch(stitchedMessages[i + 1])) continue;
+                if (breaks.Contains(i + 1) || AnyChatTagStartRegex.IsMatch(stitchedMessages[i + 1])) continue;
                 if (EndsWithTerminalPunctuation(stitchedMessages[i])) continue;
                 string combined = CleanEventDisplayText(stitchedMessages[i] + " " + stitchedMessages[i + 1], null);
                 string norm = NormalizeForMatch(combined);
@@ -1206,7 +1228,7 @@ namespace CloverEventWatcher
                     if (consumedIndices.Contains(i)) continue;
                     // In a populated chat box (4+ lines), index 0 is ALWAYS the oldest message being half-clipped
                     // by the top scroll mask — never trigger Catch-All on a half-sliced exiting old line!
-                    if (i == 0 && stitchedMessages.Count >= 4) continue;
+                    if (repaired.Contains(i) || (i == 0 && stitchedMessages.Count >= 4)) continue;
                     string msg = CleanEventDisplayText(stitchedMessages[i], null);
                     if (!EventTagRegex.IsMatch(msg)) continue;
 
@@ -1266,6 +1288,9 @@ namespace CloverEventWatcher
                 return Rules.First(rule => rule.Id == "devil_assault");
             if (IsDevilRiftFuzzyBroadcast(normalizedLine, tagged))
                 return Rules.First(rule => rule.Id == "devil_rift");
+            if (tagged && normalizedLine.Contains("scientist") &&
+                normalizedLine.Split(' ').Any(w => EditDistanceAtMost(w, "strange", 1)))
+                return Rules.First(rule => rule.Id == "strange_scientist");
             var star = FindStarRule(normalizedLine, tagged);
             if (star != null) return star;
 
@@ -1277,7 +1302,7 @@ namespace CloverEventWatcher
             {
                 if (rule.IsCatchAll) continue;
                 if (!tagged && !AllowsTaglessRule(rule, normalizedLine, words, compact)) continue;
-                if (MatchesRule(normalizedLine, rule))
+                if (MatchesRule(normalizedLine, rule) && WispEvidence(rule, normalizedLine, words))
                     return rule;
             }
 
@@ -1291,7 +1316,7 @@ namespace CloverEventWatcher
             {
                 if (rule.IsCatchAll) continue;
                 if (!tagged && !AllowsTaglessRule(rule, normalizedLine, words, compact)) continue;
-                if (!MatchesRuleTypo(words, rule)) continue;
+                if (!MatchesRuleTypo(words, rule) || !WispEvidence(rule, normalizedLine, words)) continue;
                 tier2Candidate = rule;
                 tier2Count++;
                 if (tier2Count >= 2) return null;
@@ -1305,7 +1330,7 @@ namespace CloverEventWatcher
             {
                 if (rule.IsCatchAll) continue;
                 if (!tagged && !AllowsTaglessRule(rule, normalizedLine, words, compact)) continue;
-                if (!MatchesRuleGlued(compact, rule)) continue;
+                if (!MatchesRuleGlued(compact, rule) || !WispEvidence(rule, normalizedLine, words)) continue;
                 gluedCandidate = rule;
                 gluedCount++;
                 if (gluedCount >= 2) return null;
@@ -1319,12 +1344,35 @@ namespace CloverEventWatcher
             {
                 if (rule.IsCatchAll) continue;
                 if (!tagged && !AllowsTaglessRule(rule, normalizedLine, words, compact)) continue;
-                if (!MatchesRuleIntentMultiTypo(words, rule)) continue;
+                if (!MatchesRuleIntentMultiTypo(words, rule) || !WispEvidence(rule, normalizedLine, words)) continue;
                 intentCandidate = rule;
                 intentCount++;
                 if (intentCount >= 2) return null;
             }
             return intentCount == 1 ? intentCandidate : null;
+        }
+
+        private static bool WispEvidence(EventRule rule, string line, string[] words)
+        {
+            if (!IsPriorityWispRule(rule)) return true;
+            if (rule.Id == "wind_wisp" && line.Contains("stirs") && line.Contains("leaves")) return true;
+            if (rule.Id == "light_wisp" && line.Contains("drifts") && line.Contains("canopy")) return true;
+            string color = rule.Id.Substring(0, rule.Id.IndexOf('_'));
+            foreach (var word in words)
+            {
+                string w = OcrSkeleton(word.Replace('1', 'i'));
+                if (HasColor(w, color) || (color == "light" && HasColor(w, "radiant"))) return true;
+            }
+            return false;
+        }
+
+        private static bool HasColor(string w, string color)
+        {
+            if (w == color || w == "a" + color || w == "the" + color) return true;
+            if (w.Length == color.Length - 1 && EditDistanceAtMost(w, color, 1)) return true;
+            if (w == color.Replace('i', 'l')) return true;
+            return w.StartsWith(color + "wisp") || w.StartsWith("a" + color + "wisp")
+                || w.StartsWith("the" + color + "wisp");
         }
 
         private static bool StartsNearPriorityWisp(string[] words, string compact)
@@ -1476,7 +1524,8 @@ namespace CloverEventWatcher
                 bool allFound = true;
                 foreach (string token in group)
                 {
-                    if (!ContainsRuleToken(normalizedLine, token))
+                    if (IsPriorityTaglessRule(rule) ? !(" " + normalizedLine + " ").Contains(" " + token + " ")
+                        : !ContainsRuleToken(normalizedLine, token))
                     {
                         allFound = false;
                         break;
@@ -1504,6 +1553,19 @@ namespace CloverEventWatcher
                 idx++;
             }
             return false;
+        }
+
+        internal const string BlockedRead = "#blocked";
+        internal const string TaggedRead = "#tagged";
+
+        internal static string RowEvidence(string raw)
+        {
+            if (NonEventPrefixRegex.IsMatch(raw) || IsPlayerChatLine(raw) ||
+                IsDespawnOrEndMessage(NormalizeForMatch(raw))) return BlockedRead;
+            bool tagged = EventTagRegex.IsMatch(raw) || DamagedTag.IsMatch(raw);
+            var match = MatchLines(new[] { raw }, null).FirstOrDefault();
+            if (match != null && !match.Rule.IsCatchAll) return match.Rule.Id;
+            return tagged ? TaggedRead : "";
         }
 
         internal static bool IsReadableChatMessageLine(string raw)
@@ -1742,11 +1804,8 @@ namespace CloverEventWatcher
                 return true;
             if (DevilRiftFuzzyFeels.IsMatch(normalizedLine))
                 return true;
-            if (tagged && ContainsRuleToken(normalizedLine, "off"))
-                return true;
-            if (tagged && DevilRiftOffWord.IsMatch(normalizedLine) && !normalizedLine.EndsWith(" oh"))
-                return true;
-            return false;
+            return tagged && DevilRiftOffWord.IsMatch(normalizedLine) &&
+                words.Length - (words[0] == "event" ? 1 : 0) <= 3 && Regex.IsMatch(normalizedLine, @" [o0][f1t]{2}$");
         }
 
         private static bool IsNearSomething(string word)

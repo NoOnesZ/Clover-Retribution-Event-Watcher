@@ -56,6 +56,17 @@ final class OcrTextCore {
         final double lineHeight;
         final String text;
         final String passTag;
+        private List<PositionedLine> reads;
+        private String evidence;
+
+        String evidence() {
+            if (evidence == null) evidence = EventMatcher.evidence(text);
+            return evidence;
+        }
+
+        List<PositionedLine> candidates() {
+            return reads == null ? Collections.singletonList(this) : reads;
+        }
 
         PositionedLine(double centerY, double minX, double maxX, double lineHeight, String text, String passTag) {
             this.centerY = centerY;
@@ -65,6 +76,33 @@ final class OcrTextCore {
             this.text = text;
             this.passTag = passTag;
         }
+    }
+
+    // Only narrow color-specific passes. The two full-width passes are always
+    // retained, including when colored glyphs extend into a new chat layout.
+    static int colorWidth(int[] mask, int width, int height) {
+        if (mask == null) return 0;
+        int[] ink = new int[width];
+        for (int y = 0; y < height; y++) {
+            int offset = y * width;
+            for (int x = 0; x < width; x++) if ((mask[offset + x] & 255) < 180) ink[x]++;
+        }
+        int right = -1, total = 0;
+        for (int x = 0; x < width; x++) {
+            if (ink[x] == 0) continue;
+            if (right < 0 && x > Math.max(56, width / 4)) return 0;
+            if (right >= 0 && x - right > Math.max(56, width / 10)) break;
+            right = x;
+            total += ink[x];
+        }
+        return total < 20 ? 0 : Math.min(width, Math.max(width / 2, right + 32));
+    }
+
+    static int colorScale(int width, int height) {
+        int factor = 4;
+        while (factor > 1 && (Math.max(width, height) * factor + 2 * PAD_PX > MAX_UPSCALED_EDGE
+                || (long) width * height * factor * factor > 2200000)) factor--;
+        return factor;
     }
 
     static int computeUpscaleFactor(int cropWidth, int cropHeight) {
@@ -426,8 +464,7 @@ final class OcrTextCore {
         if (pass1 != null) merged.addAll(pass1);
         if (pass2 != null) {
             for (PositionedLine inc : pass2) {
-                int matchIdx = -1;
-                double bestYDiff = Double.MAX_VALUE;
+                List<Integer> matches = new ArrayList<>();
                 for (int i = 0; i < merged.size(); i++) {
                     PositionedLine ex = merged.get(i);
                     if (ex.passTag.equals(inc.passTag)) continue;
@@ -437,15 +474,22 @@ final class OcrTextCore {
                     if (yDiff > yTol) continue;
                     boolean xOverlap = (ex.minX <= inc.maxX + 16.0) && (ex.maxX >= inc.minX - 16.0);
                     if (!xOverlap) continue;
-                    if (yDiff < bestYDiff) {
-                        bestYDiff = yDiff;
-                        matchIdx = i;
-                    }
+                    matches.add(i);
                 }
-                if (matchIdx < 0) {
+                if (matches.isEmpty()) {
                     merged.add(inc);
-                } else if (scoreOcrQuality(inc.text) > scoreOcrQuality(merged.get(matchIdx).text)) {
-                    merged.set(matchIdx, inc);
+                } else {
+                    List<PositionedLine> rows = new ArrayList<>();
+                    for (int i : matches) rows.addAll(merged.get(i).candidates());
+                    rows.addAll(inc.candidates());
+                    PositionedLine winner = vote(rows);
+                    // Absorb multiple split fragments only when the spanning read wins.
+                    if (matches.size() > 1 && !inc.candidates().contains(winner)) continue;
+                    PositionedLine result = new PositionedLine(winner.centerY, winner.minX, winner.maxX,
+                        winner.lineHeight, winner.text, winner.passTag);
+                    result.reads = rows;
+                    merged.set(matches.get(0), result);
+                    for (int i = matches.size() - 1; i > 0; i--) merged.remove((int) matches.get(i));
                 }
             }
         }
@@ -454,6 +498,91 @@ final class OcrTextCore {
             return cmpY != 0 ? cmpY : Double.compare(a.minX, b.minX);
         });
         return merged;
+    }
+
+    private static PositionedLine vote(List<PositionedLine> rows) {
+        PositionedLine winner = rows.get(0);
+        int best = Integer.MIN_VALUE;
+        for (PositionedLine row : rows) {
+            String key = row.evidence();
+            int score = Math.min(200, Math.max(-100, scoreOcrQuality(row.text)));
+            if (key.equals(EventMatcher.BLOCKED)) score += 10000;
+            else if (key.equals(EventMatcher.TAGGED)) score += 100;
+            else if (!key.isEmpty()) {
+                score += 500;
+                java.util.Set<String> support = new java.util.HashSet<>();
+                for (PositionedLine other : rows) {
+                    if (key.equals(other.evidence())) support.add(other.passTag);
+                }
+                score += 400 * (support.size() - 1);
+            }
+            if (score > best) {
+                best = score;
+                winner = row;
+            }
+        }
+        return winner;
+    }
+
+    // Remember only short tagged prefixes from the immediately previous frame.
+    // Never paste an old body into a new alert or keep a screenshot in memory.
+    static final class RowMemory {
+        private final List<PositionedLine> prefixes = new ArrayList<>();
+        private long lastMs = -1;
+
+        void clear() {
+            prefixes.clear();
+            lastMs = -1;
+        }
+
+        List<PositionedLine> recover(List<PositionedLine> rows, long now) {
+            List<PositionedLine> next = new ArrayList<>();
+            List<PositionedLine> result = new ArrayList<>(rows.size());
+            boolean recent = now > lastMs && now - lastMs <= 8000;
+            for (PositionedLine row : rows) {
+                String text = row.text;
+                if (text.startsWith("[Event] ") && text.length() <= 100 && !text.matches(".*[.!?]$")) {
+                    String prefix = EventMatcher.bodyKey(text.substring(8));
+                    if (prefix.length() >= 10 && prefix.contains(" ") && row.evidence().equals(EventMatcher.TAGGED))
+                        next.add(new PositionedLine(row.centerY, row.minX, row.maxX, row.lineHeight, prefix, row.passTag));
+                } else if (recent && !prefixes.isEmpty() && !EventMatcher.isBoundary(text)) {
+                    String key = EventMatcher.bodyKey(text);
+                    for (PositionedLine prefix : prefixes) {
+                        if (Math.abs(prefix.centerY - row.centerY) > 5 || !sameBand(prefix, row)
+                                || !key.startsWith(prefix.text + " ")) continue;
+                        String restored = "[Event] " + text;
+                        String evidence = EventMatcher.evidence(restored);
+                        if (!evidence.isEmpty() && !evidence.equals(EventMatcher.BLOCKED)
+                                && !evidence.equals(EventMatcher.TAGGED)) {
+                            row = new PositionedLine(row.centerY, row.minX, row.maxX, row.lineHeight, restored, row.passTag);
+                        }
+                        break;
+                    }
+                }
+                result.add(row);
+            }
+            prefixes.clear();
+            prefixes.addAll(next);
+            lastMs = now;
+            return result;
+        }
+
+        private boolean sameBand(PositionedLine a, PositionedLine b) {
+            if (a.passTag == null || b.passTag == null) return false;
+            int colon = a.passTag.indexOf(':');
+            return colon > 0 && b.passTag.startsWith(a.passTag.substring(0, colon + 1));
+        }
+    }
+
+    static Boolean preferredBand(List<PositionedLine> lines, Boolean previous) {
+        int balance = 0;
+        for (PositionedLine row : lines) {
+            if (row.passTag == null) continue;
+            if (row.passTag.startsWith("top:")) balance += EventMatcher.chatWeight(row.text);
+            else if (row.passTag.startsWith("bot:")) balance -= EventMatcher.chatWeight(row.text);
+        }
+        if (balance == 0) return previous;
+        return balance > 0;
     }
 
     static List<String> toLineTexts(List<PositionedLine> positioned) {

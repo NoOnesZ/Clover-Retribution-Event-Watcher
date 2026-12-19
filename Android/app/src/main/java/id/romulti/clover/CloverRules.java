@@ -53,7 +53,7 @@ final class CloverRules {
 
     static final EventMatcher.Rule[] NAMED = {
         new EventMatcher.Rule("devil_rift", "Devil Rift", 0x9333EA, true, true,
-            "something feels off|something feels|something off|devil rift|devil portal"),
+            "something feels off|something feels|devil rift|devil portal"),
         new EventMatcher.Rule("spirit_rift", "Spirit Rift", 0xF59E0B, true, true,
             "strange energy|felt throughout kingdom|energy throughout kingdom|energy felt kingdom|energy toward kingdom|energy kingdom|spirit rift|spirit portal"),
         new EventMatcher.Rule("wind_wisp", "Wind Wisp", 0x22C55E, true, true,

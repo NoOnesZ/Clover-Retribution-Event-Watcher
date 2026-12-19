@@ -1,12 +1,16 @@
 package id.romulti.clover;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class EventMatcher {
+    private static final Pattern DAMAGED_TAG = Pattern.compile(
+        "^\\s*\\[\\s*(?:vent|eent|evnt|evet|even)\\s*\\]\\s*", Pattern.CASE_INSENSITIVE);
     private static final Pattern EVENT = Pattern.compile(
         "^\\s*[,.'\";:_-]*\\s*(?:[\\[(]\\s*(?:[ectfk][vw][ec](?:nt|ni|nf|nl|n7|m|rn|nto|nt0)|l[e3][a4o]k|leek)(?:[o0l]?\\s*[\\]):|']|l?\\b)"
             + "|(?:event|eveni|evenf|evento|leak|leek)\\s*[\\]):|']"
@@ -19,6 +23,14 @@ final class EventMatcher {
         "^\\s*[\\[(]?\\s*(?:tips?|system|clover system|raid|server|global)\\s*[\\]):|]",
         Pattern.CASE_INSENSITIVE);
     private static final Pattern PLAYER = Pattern.compile("^\\s*(?:\\[[^]]+\\]\\s*)?[\\w]{2,24}:\\s+\\S");
+    private static final Pattern NON_ASCII = Pattern.compile("[^\\x00-\\x7F]");
+    private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
+    // Two misread vowels are common in the small red font. Only repair the
+    // opening Wisp name, never "bleed" or "appeared" in isolation.
+    private static final Pattern BLOOD_WISP_OPENING = Pattern.compile(
+        "^(?:a ?|the ?)?b[li1][o0e3]{2}d ?(?:w|vv)[i1l][s5]p(?= |has|appear|$)");
+    private static final Pattern SPLIT_RUMOR = Pattern.compile(
+        "^s[o0](?:m|rn)[e3]b ?[o0]? ?dy\\b(?=.*\\bmight not survive\\b)");
     private static final Pattern NON_WORD = Pattern.compile("[^a-z0-9]+");
     private static final Pattern STAR_PREFIX = Pattern.compile(
         "^(?:(?:[ectfklt]{1,2}[vw][ec](?:nt|ni|nf|nl|n7|m|rn|nto|nt0)[o0l]?|event[o0l]?|even[i1f][o0l]?)\\s*|(?:the|a) )+");
@@ -37,7 +49,7 @@ final class EventMatcher {
         "\\b(?:s[o0]m[e3]|s[o0]rn[e3]|s[o0]rr[e3])t\\s*h[a-z0-9]{1,5}\\b");
     private static final Pattern DEVIL_OFF_WORD = Pattern.compile(
         "\\b(?:[o0][f1t]{2}|oh)\\b");
-    private static final int MAX_STAR_LINES = 5;
+    private static final int MAX_MESSAGE_LINES = 5;
 
     static Frame scan(List<String> lines, boolean includeCommon) {
         Frame frame = new Frame();
@@ -46,61 +58,52 @@ final class EventMatcher {
             if (line.isEmpty()) continue;
             if (OTHER_TAG.matcher(line).find()) {
                 frame.readable = true;
-                frame.timeline.add(timelineSig(line));
-                continue;
-            }
-            Matcher tag = EVENT.matcher(line);
-            boolean tagged = tag.find();
-            if (!tagged && PLAYER.matcher(line).find()) {
-                frame.timeline.add(timelineSig(line));
-                continue;
-            }
-            String body = tagged ? line.substring(tag.end()).trim() : line;
-            if (tagged && !body.isEmpty()) frame.readable = true;
-            String normalized = normalize(body);
-            boolean starOpening = startsStar(normalized);
-            Rule star = null;
-            if (tagged || starOpening) {
-                String joined = body;
-                int last = index;
-                star = findStarRule(normalized, tagged);
-                while (last + 1 < lines.size() && last - index + 1 < MAX_STAR_LINES && !endsSentence(joined)) {
-                    String next = lines.get(last + 1).trim();
+                // Keep wrapped tips with their tag so they cannot become a replay anchor.
+                for (int n = 1; n < MAX_MESSAGE_LINES && !endsSentence(line) && index + 1 < lines.size(); n++) {
+                    String next = lines.get(index + 1).trim();
                     if (!isContinuation(next)) break;
-                    joined = joined.isEmpty() ? next : joined + " " + next;
-                    last++;
-                    if (star == null) star = findStarRule(normalize(joined), tagged);
+                    line += " " + next;
+                    index++;
                 }
-                if (star != null) {
-                    body = joined;
-                    normalized = normalize(body);
-                    index = last;
-                }
+                frame.timeline.add(timelineSig(line));
+                continue;
             }
-
-            if (normalized.isEmpty() || (!tagged && star == null && !startsRift(normalized) && !startsPriorityWisp(normalized) && !isDevilRiftFuzzyBroadcast(normalized, false))) {
+            Matcher tag = DAMAGED_TAG.matcher(line);
+            boolean repaired = tag.find();
+            if (!repaired) tag = EVENT.matcher(line);
+            boolean tagged = repaired || tag.find();
+            String body = tagged ? line.substring(tag.end()).trim() : line;
+            if (PLAYER.matcher(body).find() || OTHER_TAG.matcher(body).find()) {
+                frame.timeline.add(timelineSig(line));
+                continue;
+            }
+            String normalized = normalize(body);
+            if (!tagged && !startsStar(normalized) && !startsRift(normalized)
+                    && !startsPriorityWisp(normalized) && !isDevilRiftFuzzyBroadcast(normalized, false)) {
                 if (normalized.length() >= 8) frame.timeline.add(timelineSig(line));
                 continue;
             }
 
-            if (star == null && index + 1 < lines.size() && !endsSentence(body)) {
+            // Join before matching, since a third or fourth row may cancel an apparent spawn.
+            for (int n = 1; n < MAX_MESSAGE_LINES && !endsSentence(body) && index + 1 < lines.size(); n++) {
                 String next = lines.get(index + 1).trim();
-                if (isContinuation(next)) {
-                    body += " " + next;
-                    normalized = normalize(body);
-                    index++;
-                }
+                if (body.isEmpty() ? isBoundary(next) : !isContinuation(next)) break;
+                body = body.isEmpty() ? next : body + " " + next;
+                index++;
             }
-
+            normalized = normalize(body);
+            if (normalized.isEmpty()) continue;
+            if (tagged && !repaired) frame.readable = true;
+            Rule star = findStarRule(normalized, tagged);
             int timelineIndex = frame.timeline.size();
             frame.timeline.add(timelineSig(tagged ? "[Event] " + body : body));
 
-            if (isDespawnOrEnd(normalized) || containsAny(normalized, CloverRules.TIP_PHRASES)) continue;
+            if (isDespawnOrEnd(normalized) || isTipFragment(normalized)) continue;
             Rule rule = star != null ? star : findRule(normalized, tagged);
             if (rule == null && EXPLICIT_LEAK_TAG.matcher(line).find()) {
                 rule = findNamedById("leak_event");
             }
-            if (rule == null && tagged && isReadableUnknown(body)) {
+            if (rule == null && tagged && !repaired && isReadableUnknown(body)) {
                 rule = CloverRules.UNKNOWN;
             }
             if (rule == null) continue;
@@ -113,9 +116,36 @@ final class EventMatcher {
         return frame;
     }
 
+    // A row vote is local to one capture. A negative reading keeps a clear
+    // despawn or player/tip prefix from being erased by a color-only pass.
+    static final String BLOCKED = "#blocked";
+    static final String TAGGED = "#tagged";
+    static String evidence(String text) {
+        if (OTHER_TAG.matcher(text).find() || PLAYER.matcher(text).find()) return BLOCKED;
+        if (isDespawnOrEnd(normalize(text))) return BLOCKED;
+        boolean tagged = EVENT.matcher(text).find() || DAMAGED_TAG.matcher(text).find();
+        Frame read = scan(Collections.singletonList(text), true);
+        if (!read.events.isEmpty() && !read.events.get(0).rule.isCatchAll()) return read.events.get(0).rule.id;
+        return tagged ? TAGGED : "";
+    }
+
+    static int chatWeight(String text) {
+        if (OTHER_TAG.matcher(text).find() || PLAYER.matcher(text).find()) return 1;
+        if (EVENT.matcher(text).find()) return 3;
+        String norm = normalize(text);
+        if (!DAMAGED_TAG.matcher(text).find() && !startsRift(norm) && !startsPriorityWisp(norm)
+                && !startsStar(norm) && !isDevilRiftFuzzyBroadcast(norm, false)) return 0;
+        String key = evidence(text);
+        return key.isEmpty() || key.equals(TAGGED) || key.equals(BLOCKED) ? 0 : 2;
+    }
+
+    static boolean isBoundary(String line) {
+        return line.isEmpty() || EVENT.matcher(line).find() || DAMAGED_TAG.matcher(line).find()
+            || OTHER_TAG.matcher(line).find() || PLAYER.matcher(line).find();
+    }
+
     private static boolean isContinuation(String line) {
-        if (line.isEmpty() || EVENT.matcher(line).find() || OTHER_TAG.matcher(line).find() ||
-                PLAYER.matcher(line).find()) return false;
+        if (isBoundary(line)) return false;
         String normalized = normalize(line);
         return !startsRift(normalized) && !startsPriorityWisp(normalized) && findStarRule(normalized, false) == null;
     }
@@ -131,12 +161,16 @@ final class EventMatcher {
         if (tagged && GIANT_SEAL.matcher(line).find()) return CloverRules.GIANT_DEMON;
         if (isDevilRiftFuzzyBroadcast(line, tagged)) return CloverRules.NAMED[0];
         String[] words = line.split(" ");
+        if (tagged && line.contains("scientist")) {
+            // A deleted 'a' leaves "rn", which the OCR skeleton would collapse to 'm'.
+            for (String word : words) if (editDistanceAtMost(word, "strange", 1)) return findNamedById("strange_scientist");
+        }
         String compact = intentSkeleton(line).replace(" ", "");
 
         // Tier 1: Exact token-group match
         for (Rule rule : CloverRules.ALL_NAMED) {
             if (!tagged && !allowsTaglessRule(rule, line, words, compact)) continue;
-            if (rule.matches(line)) return rule;
+            if (rule.matches(line) && wispEvidence(rule, line, words)) return rule;
         }
         if (!tagged && !startsRift(line) && !startsPriorityWisp(line)) return null;
 
@@ -145,7 +179,7 @@ final class EventMatcher {
         int tier2Count = 0;
         for (Rule rule : CloverRules.ALL_NAMED) {
             if (!tagged && !allowsTaglessRule(rule, line, words, compact)) continue;
-            if (!rule.matchesTypo(words)) continue;
+            if (!rule.matchesTypo(words) || !wispEvidence(rule, line, words)) continue;
             tier2Candidate = rule;
             if (++tier2Count >= 2) return null;
         }
@@ -156,7 +190,7 @@ final class EventMatcher {
         int gluedCount = 0;
         for (Rule rule : CloverRules.ALL_NAMED) {
             if (!tagged && !allowsTaglessRule(rule, line, words, compact)) continue;
-            if (!rule.matchesGlued(compact)) continue;
+            if (!rule.matchesGlued(compact) || !wispEvidence(rule, line, words)) continue;
             gluedCandidate = rule;
             if (++gluedCount >= 2) return null;
         }
@@ -167,7 +201,7 @@ final class EventMatcher {
         int intentCount = 0;
         for (Rule rule : CloverRules.ALL_NAMED) {
             if (!tagged && !allowsTaglessRule(rule, line, words, compact)) continue;
-            if (!rule.matchesIntentMultiTypo(words)) continue;
+            if (!rule.matchesIntentMultiTypo(words) || !wispEvidence(rule, line, words)) continue;
             intentCandidate = rule;
             if (++intentCount >= 2) return null;
         }
@@ -194,6 +228,28 @@ final class EventMatcher {
     private static boolean isPriorityWispRule(Rule rule) {
         return rule.id.equals("wind_wisp") || rule.id.equals("blood_wisp")
             || rule.id.equals("light_wisp") || rule.id.equals("spirit_wisp");
+    }
+
+    // Allow a missing glyph, digit confusion or two distinctive context words.
+    // A generic "appeared" and an unrelated near-spelling cannot identify a color.
+    private static boolean wispEvidence(Rule rule, String line, String[] words) {
+        if (!isPriorityWispRule(rule)) return true;
+        if (rule.id.equals("wind_wisp") && line.contains("stirs") && line.contains("leaves")) return true;
+        if (rule.id.equals("light_wisp") && line.contains("drifts") && line.contains("canopy")) return true;
+        String color = rule.id.substring(0, rule.id.indexOf('_'));
+        for (String word : words) {
+            String w = ocrSkeleton(word.replace('1', 'i'));
+            if (hasColor(w, color) || (color.equals("light") && hasColor(w, "radiant"))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasColor(String w, String color) {
+        if (w.equals(color) || w.equals("a" + color) || w.equals("the" + color)) return true;
+        if (w.length() == color.length() - 1 && editDistanceAtMost(w, color, 1)) return true;
+        if (w.equals(color.replace('i', 'l'))) return true;
+        return w.startsWith(color + "wisp") || w.startsWith("a" + color + "wisp")
+            || w.startsWith("the" + color + "wisp");
     }
 
     private static boolean startsPriorityWisp(String line) {
@@ -332,7 +388,18 @@ final class EventMatcher {
     }
 
     private static String normalize(String s) {
-        return NON_WORD.matcher(s.toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
+        if (NON_ASCII.matcher(s).find()) {
+            // Drop accent marks before tokenizing so a marked vowel stays in the word.
+            s = COMBINING_MARKS.matcher(Normalizer.normalize(s, Normalizer.Form.NFD)).replaceAll("");
+        }
+        String clean = NON_WORD.matcher(s.toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
+        Matcher blood = BLOOD_WISP_OPENING.matcher(clean);
+        if (blood.find()) {
+            String tail = clean.substring(blood.end()).trim();
+            return tail.isEmpty() ? "blood wisp" : "blood wisp " + tail;
+        }
+        if (clean.startsWith("s")) clean = SPLIT_RUMOR.matcher(clean).replaceFirst("somebody");
+        return clean;
     }
 
     static String bodyKey(String text) {
@@ -430,8 +497,8 @@ final class EventMatcher {
         }
         if (DEVIL_GLUED_FEELS_OFF.matcher(line).find()) return true;
         if (DEVIL_FUZZY_FEELS.matcher(line).find()) return true;
-        if (tagged && line.contains(" off")) return true;
-        return tagged && DEVIL_OFF_WORD.matcher(line).find() && !line.endsWith(" oh");
+        return tagged && DEVIL_OFF_WORD.matcher(line).find() && !line.endsWith(" oh")
+            && words.length <= 3 && line.matches(".* [o0][f1t]{2}");
     }
 
     private static boolean isNearSomething(String word) {
@@ -505,12 +572,16 @@ final class EventMatcher {
 
     private static boolean isReadableUnknown(String body) {
         if (body == null || body.trim().length() < 16) return false;
+        String norm = normalize(body);
+        if (norm.endsWith(" has") || norm.endsWith(" have") || norm.endsWith(" was") || norm.endsWith(" been"))
+            return false;
         String[] tokens = body.trim().split("\\s+");
         int total = 0;
         int clean = 0;
         for (String tok : tokens) {
             String trimmed = tok.replaceAll("^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "");
             if (trimmed.isEmpty()) continue;
+            if (trimmed.matches("[A-Za-z]+[0-9][A-Za-z0-9]*[0-9][A-Za-z0-9]*")) return false;
             total++;
             if (trimmed.length() == 1 && (trimmed.equalsIgnoreCase("a") || trimmed.equals("I"))) {
                 clean++;
@@ -536,6 +607,10 @@ final class EventMatcher {
             if (ok && hasVowel && innerUpper == 0) clean++;
         }
         return total >= 4 && clean >= 4 && ((double) clean / total) >= 0.55;
+    }
+
+    static boolean isTipFragment(String text) {
+        return containsAny(text, CloverRules.TIP_PHRASES);
     }
 
     private static boolean containsAny(String s, String[] values) {
@@ -571,7 +646,9 @@ final class EventMatcher {
         boolean matches(String line) {
             for (String[] group : tokenGroups) {
                 int i = 0;
-                while (i < group.length && line.contains(group[i])) i++;
+                while (i < group.length && (priority
+                        ? (" " + line + " ").contains(" " + group[i] + " ")
+                        : line.contains(group[i]))) i++;
                 if (i == group.length) return true;
             }
             return false;

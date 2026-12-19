@@ -94,6 +94,7 @@ public final class WatchService extends Service {
     private final Random random = new Random();
     private final AutomationCore.ChatWakeTracker chatWakeTracker = new AutomationCore.ChatWakeTracker();
     private final EventHistory history = new EventHistory();
+    private final OcrTextCore.RowMemory rowMemory = new OcrTextCore.RowMemory();
     private volatile boolean active;
     private volatile String stopMessage = "Monitoring stopped.";
     private final ThreadPoolExecutor delivery = new ThreadPoolExecutor(
@@ -113,6 +114,7 @@ public final class WatchService extends Service {
         @Override
         public void onCapturedContentVisibilityChanged(boolean visible) {
             isVisible = visible;
+            if (!visible) rowMemory.clear();
             if (active && !visible) setStatus("Active · open Roblox to resume scanning.");
         }
     };
@@ -273,6 +275,7 @@ public final class WatchService extends Service {
             reader = replacement;
             nextScan = 0;
             generation++;
+            rowMemory.clear();
         } catch (RuntimeException failure) {
             if (replacement != null) replacement.close();
             end("Capture failed to resize display. Restart monitoring.");
@@ -288,6 +291,7 @@ public final class WatchService extends Service {
             if (!isVisible || inFlight || now < nextScan) return;
             nextScan = now + SCAN_MS;
             if (image.getWidth() < image.getHeight()) {
+                rowMemory.clear();
                 setStatus("Active · waiting for Roblox in landscape.");
                 return;
             }
@@ -353,7 +357,7 @@ public final class WatchService extends Service {
             return;
         }
         if (index == bands.size()) {
-            boolean chatReadable = onRecognized(allPositioned);
+            boolean chatReadable = onRecognized(rowMemory.recover(allPositioned, frameCapturedAtMs));
             if (modalCrop != null && modalCrop.isUsable()) {
                 recognizeTeleportModal(modalCrop, chatReadable, frameGeneration, frameCapturedAtMs);
             } else {
@@ -583,15 +587,7 @@ public final class WatchService extends Service {
         lastScanUnreadable = !frame.readable;
 
         if (frame.readable) {
-            int topCount = 0;
-            int botCount = 0;
-            for (OcrTextCore.PositionedLine pl : allPositioned) {
-                if (pl.passTag != null && pl.passTag.startsWith("top:")) topCount++;
-                else if (pl.passTag != null && pl.passTag.startsWith("bot:")) botCount++;
-            }
-            if (topCount > 0 && botCount == 0) lastReadableTopBand = Boolean.TRUE;
-            else if (botCount > 0 && topCount == 0) lastReadableTopBand = Boolean.FALSE;
-            else if (topCount > 0 && botCount > 0) lastReadableTopBand = topCount >= botCount;
+            lastReadableTopBand = OcrTextCore.preferredBand(allPositioned, lastReadableTopBand);
         }
 
         String time = DateFormat.getTimeFormat(this).format(new Date());
@@ -734,6 +730,7 @@ public final class WatchService extends Service {
 
     private void onLeftRobloxLandscape() {
         if (wasInRobloxLandscape) {
+            rowMemory.clear();
             wasInRobloxLandscape = false;
             chatWakeTracker.reset();
         }

@@ -29,6 +29,7 @@ namespace CloverEventWatcher
         private CloverConfig _config = new CloverConfig();
         private readonly RobloxLogTracker _logTracker = new RobloxLogTracker();
         private readonly DiscordNotifier _notifier = new DiscordNotifier();
+        private readonly Dictionary<int, ChatOcrEngine.RowMemory> _rowMemory = new Dictionary<int, ChatOcrEngine.RowMemory>();
         private readonly object _stateLock = new object();
         private readonly SemaphoreSlim _scanGate = new SemaphoreSlim(1, 1);
 
@@ -52,7 +53,7 @@ namespace CloverEventWatcher
 
         public string Id { get { return "clover-event-watcher"; } }
         public string DisplayName { get { return "Clover Event Watcher"; } }
-        public string Version { get { return "1.6.0"; } }
+        public string Version { get { return "1.6.3"; } }
         public bool HasActiveBackgroundWork { get { return _watcherRunning; } }
 
         internal IRoMultiHost Host { get { return _host; } }
@@ -208,6 +209,7 @@ namespace CloverEventWatcher
                 oldCts = _watcherCts;
                 _watcherCts = new CancellationTokenSource();
                 _mapChangeRetries.Clear();
+                _rowMemory.Clear();
                 intervalSec = Math.Max(2, Math.Min(60, _config.ScanIntervalSeconds));
             }
             if (oldCts != null) { try { oldCts.Cancel(); oldCts.Dispose(); } catch { } }
@@ -236,6 +238,7 @@ namespace CloverEventWatcher
                 ctsToCancel = _watcherCts;
                 _watcherCts = null;
                 _mapChangeRetries.Clear();
+                _rowMemory.Clear();
             }
             if (ctsToCancel != null) { try { ctsToCancel.Cancel(); ctsToCancel.Dispose(); } catch { } }
             if (toDispose != null) toDispose.Dispose();
@@ -352,6 +355,8 @@ namespace CloverEventWatcher
             {
                 foreach (int dead in _mapChangeRetries.Keys.Where(k => !activePids.Contains(k)).ToList())
                     _mapChangeRetries.Remove(dead);
+                foreach (int dead in _rowMemory.Keys.Where(k => !activePids.Contains(k)).ToList())
+                    _rowMemory.Remove(dead);
             }
             _logTracker.PruneExitedPids(activePids);
             _notifier.PruneExitedPids(activePids);
@@ -580,11 +585,19 @@ namespace CloverEventWatcher
                 if (!ShouldProcessCaptureForBaseline(cap))
                     continue;
 
+                string jobId = server != null ? server.JobId : null;
+                ChatOcrEngine.RowMemory memory;
+                lock (_stateLock)
+                {
+                    if (!IsSessionActive(epoch, ct)) return;
+                    if (!_rowMemory.TryGetValue(inst.ProcessId, out memory))
+                        _rowMemory[inst.ProcessId] = memory = new ChatOcrEngine.RowMemory();
+                }
+                memory.Recover(cap, jobId, DateTime.UtcNow);
                 List<string> timeline;
                 var visible = EventCatalog.MatchAllOccurrences(cap.OcrLines, cfg, out timeline);
                 bool initBase;
                 int baseCount;
-                string jobId = server != null ? server.JobId : null;
                 bool waitForPeekBaseline = cfg.AutoPeekEnabled && inst.IsAfkSaver && !inst.IsDocked;
                 var newEvents = _notifier.FilterNewOccurrencesForPid(
                     inst.ProcessId, jobId, timeline, visible,

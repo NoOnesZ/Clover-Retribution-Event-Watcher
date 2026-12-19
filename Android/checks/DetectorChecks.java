@@ -45,8 +45,115 @@ public final class DetectorChecks {
         }
 
         verifyOcrTextCore();
+        verifyCompetingReads();
+        verifyAuditCases();
         verifyAutomationAndTeleportPopup();
         System.out.println("Android detector checks passed.");
+    }
+
+    private static OcrTextCore.PositionedLine row(String pass, String text) {
+        return new OcrTextCore.PositionedLine(30, 12, 270, 12, text, pass);
+    }
+
+    private static void verifyAuditCases() {
+        for (String tag : Arrays.asList("vent", "Eent", "Evnt", "Evet", "Even")) {
+            expectIds(scan("[" + tag + "] Four stars glow in the sky."), "star_4");
+            expectIds(scan("[" + tag + "] A silver comet passes over the valley."));
+            expectIds(scan("[" + tag + "] Alice: Something feels off..."));
+            expectIds(scan("[" + tag + "] A blood wisp vanished."));
+        }
+        expectIds(scan("[Event] A", "blood", "wisp has appeared across the grasslands"), "blood_wisp");
+        expectIds(EventMatcher.scan(Arrays.asList("[Event] The Bandit Lord", "of the grasslands has now",
+            "vanished into the distance."), true));
+        expectIds(scan("[Event] A", "", "blood", "wisp has appeared"));
+        for (String body : Arrays.asList("A wild wisp appears in the grasslands", "A slight wisp appears in the jungle",
+                "The flood has appeared across the grasslands", "Something is off about the price of this item.")) {
+            expectIds(scan("[Event] " + body), "unknown_event");
+            expectIds(scan(body));
+        }
+        expectIds(scan("[Event] The Banon Loco of the grau1and8 has now Into the dbfanoe."));
+        expectIds(scan("[Event] The Bandh Lota of the grasslands has"));
+        List<OcrTextCore.PositionedLine> split = Arrays.asList(
+            new OcrTextCore.PositionedLine(30, 12, 65, 12, "[Event]", "top:p1"),
+            new OcrTextCore.PositionedLine(30, 66, 222, 12, "Something feels off...", "top:p1"));
+        List<OcrTextCore.PositionedLine> whole = Collections.singletonList(row("top:p2", "[Event] Something feels off..."));
+        for (boolean reverse : new boolean[]{true, false}) {
+            List<OcrTextCore.PositionedLine> merged = OcrTextCore.mergePasses(reverse ? whole : split, reverse ? split : whole);
+            if (merged.size() != 1) throw new AssertionError("split row duplicated");
+            expectIds(scan(merged.get(0).text), "devil_rift");
+        }
+        expectIds(scan("[Evnt] [Tips] Something feels off..."));
+        expectIds(scan("[Event] A strnge scientist has arrived."), "strange_scientist");
+        expectIds(scan("Player: [Evnt] Something feels off..."));
+        List<OcrTextCore.PositionedLine> hud = Arrays.asList(row("bot:p1", "Inventory"),
+            row("bot:p1", "HP 190"), row("bot:p1", "Unlock chat"), row("top:p3", "[Event] Something feels off..."));
+        if (!Boolean.TRUE.equals(OcrTextCore.preferredBand(hud, false))
+                || OcrTextCore.preferredBand(hud.subList(0, 3), null) != null)
+            throw new AssertionError("HUD outvoted chat");
+        int[] mask = new int[749 * 280];
+        Arrays.fill(mask, 0xffffffff);
+        Arrays.fill(mask, 650, 700, 0xff000000);
+        if (OcrTextCore.colorWidth(mask, 749, 280) != 0) throw new AssertionError("HUD-only accent");
+        Arrays.fill(mask, 24, 365, 0xff000000);
+        int width = OcrTextCore.colorWidth(mask, 749, 280);
+        if (width < 365 || width >= 650 || OcrTextCore.colorScale(width, 280) != 4)
+            throw new AssertionError("adaptive color scale");
+        Arrays.fill(mask, 365, 740, 0xff000000);
+        if (OcrTextCore.colorWidth(mask, 749, 280) != 749) throw new AssertionError("long row clipped");
+        for (int i = 0; i < 6; i++) {
+            OcrTextCore.RowMemory memory = new OcrTextCore.RowMemory();
+            memory.recover(Collections.singletonList(row("top:p1", "[Event] The air grows")), 1000);
+            String body = i == 3 ? "The sky grows heavy" : "The air grows heavy";
+            if (i == 4) body += " and fades.";
+            if (i == 5) body = "[Tips] " + body;
+            List<OcrTextCore.PositionedLine> recovered = memory.recover(
+                Collections.singletonList(row(i == 2 ? "bot:p1" : "top:p2", body)), i == 1 ? 10000 : 4000);
+            expectIds(scan(recovered.get(0).text), i == 0 ? new String[]{"corrupted_night"} : new String[0]);
+            expectIds(scan(memory.recover(Collections.singletonList(row("top:p2", "The air grows heavy")), 12000).get(0).text));
+        }
+        String wisp = "[Event] A blood wisp has appeared";
+        List<OcrTextCore.PositionedLine> votes = Collections.singletonList(row("top:p1",
+            "A blxxd wisp has appeared across the grasslands"));
+        votes = OcrTextCore.mergePasses(votes, Collections.singletonList(row("top:p2", wisp)));
+        expectIds(scan(votes.get(0).text), "blood_wisp");
+        votes = OcrTextCore.mergePasses(votes, Collections.singletonList(row("top:p3",
+            "[Event] A light wisp has appeared across the grasslands")));
+        votes = OcrTextCore.mergePasses(votes, Collections.singletonList(row("top:p4", wisp)));
+        expectIds(scan(votes.get(0).text), "blood_wisp");
+        votes = OcrTextCore.mergePasses(Collections.singletonList(row("p1",
+            "[Event] The Warlord of the Grasslands steps forward")), Collections.singletonList(
+            row("p2", "[Event] Warlord vanished")));
+        expectIds(EventMatcher.scan(OcrTextCore.toLineTexts(votes), true));
+        EventHistory history = new EventHistory();
+        String tip = "[Tips] You must have your grimoire";
+        history.observe(scan("[Tips] Ready."), 0);
+        if (history.observe(scan(wisp), 3000).size() != 1) throw new AssertionError("first spawn");
+        history.observe(scan(tip, "equipped to cast spells."), 6000);
+        history.observe(scan(tip), 9000);
+        history.observe(scan(tip), 297000);
+        if (history.observe(scan(wisp, tip, "equipped to cast spells."), 300000).size() != 1)
+            throw new AssertionError("generic tip blocked respawn");
+    }
+
+    private static void verifyCompetingReads() {
+        OcrTextCore.PositionedLine partial = new OcrTextCore.PositionedLine(
+            22, 6, 190, 13, "[Event] A blood wisp has appeared", "red");
+        OcrTextCore.PositionedLine noisy = new OcrTextCore.PositionedLine(
+            23, 6, 290, 13, "[Event] A blxxd wisp has appeared across the grasslands", "gray");
+        for (boolean reverse : new boolean[] { false, true }) {
+            List<OcrTextCore.PositionedLine> result = OcrTextCore.mergePasses(
+                Collections.singletonList(reverse ? noisy : partial),
+                Collections.singletonList(reverse ? partial : noisy));
+            expectIds(EventMatcher.scan(OcrTextCore.toLineTexts(result), true), "blood_wisp");
+        }
+        OcrTextCore.PositionedLine isolated = new OcrTextCore.PositionedLine(
+            22, 8, 200, 13, "A bleed wisp has appeared", "red");
+        expectIds(EventMatcher.scan(OcrTextCore.toLineTexts(OcrTextCore.mergePasses(
+            Collections.singletonList(noisy), Collections.singletonList(isolated))), true), "blood_wisp");
+        OcrTextCore.PositionedLine end = new OcrTextCore.PositionedLine(
+            22, 6, 290, 13, "[Event] A blood wisp has vanished from the grasslands", "gray");
+        expectIds(EventMatcher.scan(OcrTextCore.toLineTexts(OcrTextCore.mergePasses(
+            Collections.singletonList(partial), Collections.singletonList(end))), true));
     }
 
     private static void verifyAutomationAndTeleportPopup() {

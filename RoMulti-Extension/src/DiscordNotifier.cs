@@ -417,7 +417,9 @@ namespace CloverEventWatcher
         private static bool IsGenericTipOrSystemSig(string sig)
         {
             if (string.IsNullOrEmpty(sig)) return true;
-            return sig.StartsWith("tips ", StringComparison.OrdinalIgnoreCase) ||
+            return EventCatalog.IsTipFragment(sig) || sig == "tips" || sig == "tip" || sig == "system" || sig == "clover system" ||
+                sig.StartsWith("server ") || sig.StartsWith("global ") ||
+                sig.StartsWith("tips ", StringComparison.OrdinalIgnoreCase) ||
                 sig.StartsWith("tip ", StringComparison.OrdinalIgnoreCase) ||
                 sig.StartsWith("system ", StringComparison.OrdinalIgnoreCase) ||
                 sig.StartsWith("clover system ", StringComparison.OrdinalIgnoreCase) ||
@@ -501,7 +503,7 @@ namespace CloverEventWatcher
                     SameNeighbor(anchor.PrevSig, prevSig);
                 bool nextMatch = !string.IsNullOrEmpty(nextSig) && !string.IsNullOrEmpty(anchor.NextSig) &&
                     SameNeighbor(anchor.NextSig, nextSig);
-                if (prevMatch && nextMatch)
+                if (prevMatch && nextMatch && (!IsGenericTipOrSystemSig(prevSig) || !IsGenericTipOrSystemSig(nextSig)))
                     return true;
                 if (prevMatch && !IsGenericTipOrSystemSig(prevSig) && (string.IsNullOrEmpty(anchor.NextSig) || nextMatch))
                     return true;

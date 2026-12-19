@@ -34,7 +34,93 @@ namespace CloverEventWatcher
             Run("ChatOcrEngine MergePositionedLines absorbs split fragments and CropEventBox rejects mixed Top/Bottom sections", TestMergeFragmentsAndMixedCropSections);
             Run("RobloxLogTracker incremental stream tailing and multi-instance log reservation", TestIncrementalLogTailAndReservation);
             Run("EventCatalog tag-less 7 Stars, 3-line despawn, word-boundary off, null SameBroadcastText, and enum validation", TestCatalogAndConfigEdgeCases);
+            Run("OCR audit cases", TestOcrAudit);
             return _failures == 0 ? 0 : 1;
+        }
+
+        private static ChatOcrEngine.PositionedOcrLine Row(string tag, string text)
+        {
+            return new ChatOcrEngine.PositionedOcrLine { CenterY = 30, MinX = 12, MaxX = 270, LineHeight = 12, Text = text, SourceTag = tag };
+        }
+
+        private static void TestOcrAudit()
+        {
+            var cfg = new CloverConfig();
+            Func<string, string> id = text => string.Join(",", EventCatalog.MatchLines(new[] { text }, cfg).Select(e => e.Rule.Id));
+            foreach (var tag in new[] { "vent", "Eent", "Evnt", "Evet", "Even" })
+            {
+                var prefix = "[" + tag + "] ";
+                Assert(id(prefix + "Four stars glow in the sky.") == "star_4", "broken tag " + tag);
+                Assert(id(prefix + "A silver comet passes over the valley.") == "", "unknown from broken tag");
+                Assert(id(prefix + "Alice: Something feels off...") == "", "player from broken tag");
+                Assert(id(prefix + "A blood wisp vanished.") == "", "despawn from broken tag");
+            }
+            Assert(id("[Event] A bleed wisp has appeared across the grasslands") == "blood_wisp", "bleed");
+            Assert(id("[Event] Someb\u014ddy hl might not survive to") == "devil_rumors", "accent");
+            Assert(EventCatalog.MatchLines(new[] { "[Event] The", "", "Bandit Lord has arrived." }, cfg).Count == 0, "gap");
+            foreach (var body in new[] { "A wild wisp appears in the grasslands", "A slight wisp appears in the jungle",
+                "The flood has appeared across the grasslands", "Something is off about the price of this item." })
+            {
+                Assert(id("[Event] " + body) == "unknown_event", body);
+                Assert(id(body) == "", "tagless " + body);
+            }
+            var notifier = new DiscordNotifier();
+            DateTime start = DateTime.UtcNow;
+            Func<int, string[], int> alerts = (seconds, lines) => {
+                List<string> timeline;
+                bool baseline;
+                int count;
+                var matches = EventCatalog.MatchAllOccurrences(lines, cfg, out timeline);
+                return notifier.FilterNewOccurrencesForPid(81, "job", timeline, matches, false,
+                    out baseline, out count, start.AddSeconds(seconds)).Count;
+            };
+            var tip = new[] { "[Tips] You must have your grimoire", "equipped to cast spells." };
+            var spawn = new[] { "[Event] A blood wisp has appeared across the grasslands." };
+            Assert(alerts(0, tip) == 0 && alerts(3, spawn) == 1, "initial spawn");
+            for (int t = 6; t <= 30; t += 3) alerts(t, tip);
+            Assert(alerts(300, spawn.Concat(tip).ToArray()) == 1, "wrapped tip blocked respawn");
+            Assert(alerts(303, spawn.Concat(tip).ToArray()) == 0, "duplicate visible spawn");
+            Assert(id("[Event] A strnge scientist has arrived.") == "strange_scientist", "deleted vowel");
+            Assert(id("[Evnt] [Tips] Something feels off...") == "", "embedded tip");
+            Assert(id("Player: [Evnt] Something feels off...") == "", "player quoting event");
+            Assert(id("(Event) The Banon Loco of the grau1and8 has now Into the dbfanoe.") == "", "garbled despawn");
+            Assert(id("(Event) The Bandh Lota of the grasslands has") == "", "clipped auxiliary");
+            var full = new List<ChatOcrEngine.PositionedOcrLine> { Row("p1", "[Event: Sornething feels off..") };
+            ChatOcrEngine.MergePositionedLines(full, new List<ChatOcrEngine.PositionedOcrLine> {
+                Row("p2", "[Event]"), Row("p2", "...ng feels off...") });
+            Assert(id(full.Single().Text) == "devil_rift", "fragment duplicated rift");
+            var ink = new int[749];
+            for (int x = 650; x < 700; x++) ink[x] = 1;
+            Assert(ChatOcrEngine.ColorWidth(ink) == 0, "HUD only");
+            for (int x = 24; x < 365; x++) ink[x] = 1;
+            Assert(ChatOcrEngine.ColorWidth(ink) == 396, "adaptive width");
+            for (int x = 365; x < 740; x++) ink[x] = 1;
+            Assert(ChatOcrEngine.ColorWidth(ink) == 749, "full width");
+            for (int i = 0; i < 7; i++)
+            {
+                var memory = new ChatOcrEngine.RowMemory();
+                var cap = new ChatCaptureResult();
+                var now = DateTime.UtcNow;
+                cap.LineBoxes.Add(new OcrLineBox { CropSection = "top", PreviewTopY = 100 });
+                cap.OcrLines.Add("[Event] The air grows");
+                memory.Recover(cap, "first", now);
+                cap.OcrLines[0] = i == 3 ? "The sky grows heavy" : "The air grows heavy";
+                if (i == 2) cap.LineBoxes[0].CropSection = "bot";
+                if (i == 4) cap.OcrLines[0] += " and fades.";
+                if (i == 5) cap.OcrLines[0] = "[Tips] The air grows heavy";
+                memory.Recover(cap, i == 6 ? "second" : "first", now.AddSeconds(i == 1 ? 9 : 3));
+                Assert(id(cap.OcrLines[0]) == (i == 0 ? "corrupted_night" : ""), "cross-frame " + i);
+            }
+            string wisp = "[Event] A blood wisp has appeared";
+            var rows = new List<ChatOcrEngine.PositionedOcrLine> { Row("p1", "A blxxd wisp has appeared across the grasslands") };
+            ChatOcrEngine.MergePositionedLines(rows, new List<ChatOcrEngine.PositionedOcrLine> { Row("p2", wisp) });
+            Assert(id(rows.Single().Text) == "blood_wisp", "shorter named read");
+            ChatOcrEngine.MergePositionedLines(rows, new List<ChatOcrEngine.PositionedOcrLine> {
+                Row("p3", "[Event] A light wisp has appeared across the grasslands"), Row("p4", wisp) });
+            Assert(id(rows.Single().Text) == "blood_wisp", "multiple votes");
+            rows = new List<ChatOcrEngine.PositionedOcrLine> { Row("p1", "[Event] The Warlord of the Grasslands steps forward") };
+            ChatOcrEngine.MergePositionedLines(rows, new List<ChatOcrEngine.PositionedOcrLine> { Row("p2", "[Event] Warlord vanished") });
+            Assert(id(rows.Single().Text) == "", "despawn vote");
         }
 
         private static void Run(string name, Action test)
