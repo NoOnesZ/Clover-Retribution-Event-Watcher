@@ -25,6 +25,7 @@ namespace CloverEventWatcher
         public double PreviewMaxX { get; set; }
         public double PreviewTopY { get; set; }
         public double PreviewBottomY { get; set; }
+        public string CropSection { get; set; }
     }
 
     public sealed class ChatCaptureResult
@@ -67,7 +68,7 @@ namespace CloverEventWatcher
     {
         private static readonly object EngineLock = new object();
         private static OcrEngine _cachedEngine;
-        private static bool _engineInitAttempted;
+        private static DateTime _lastEngineFailureUtc = DateTime.MinValue;
 
         public static string GetAvailableOcrLanguage()
         {
@@ -79,22 +80,44 @@ namespace CloverEventWatcher
         {
             lock (EngineLock)
             {
-                if (!_engineInitAttempted)
+                if (_cachedEngine != null) return _cachedEngine;
+                if (_lastEngineFailureUtc != DateTime.MinValue &&
+                    (DateTime.UtcNow - _lastEngineFailureUtc).TotalSeconds < 10.0)
+                    return null;
+
+                try
                 {
-                    _engineInitAttempted = true;
-                    try
+                    // Prefer English OCR for Clover Retribution's English broadcasts even on non-English Windows profiles.
+                    Windows.Globalization.Language englishExact = null;
+                    Windows.Globalization.Language englishAny = null;
+                    foreach (var lang in OcrEngine.AvailableRecognizerLanguages)
                     {
-                        _cachedEngine = OcrEngine.TryCreateFromUserProfileLanguages();
-                        if (_cachedEngine == null && OcrEngine.AvailableRecognizerLanguages.Count > 0)
+                        string tag = lang.LanguageTag ?? "";
+                        if (string.Equals(tag, "en-US", StringComparison.OrdinalIgnoreCase))
                         {
-                            _cachedEngine = OcrEngine.TryCreateFromLanguage(OcrEngine.AvailableRecognizerLanguages[0]);
+                            englishExact = lang;
+                            break;
                         }
+                        if (englishAny == null && tag.StartsWith("en-", StringComparison.OrdinalIgnoreCase))
+                            englishAny = lang;
                     }
-                    catch
-                    {
-                        _cachedEngine = null;
-                    }
+
+                    if (englishExact != null)
+                        _cachedEngine = OcrEngine.TryCreateFromLanguage(englishExact);
+                    if (_cachedEngine == null && englishAny != null)
+                        _cachedEngine = OcrEngine.TryCreateFromLanguage(englishAny);
+                    if (_cachedEngine == null)
+                        _cachedEngine = OcrEngine.TryCreateFromUserProfileLanguages();
+                    if (_cachedEngine == null && OcrEngine.AvailableRecognizerLanguages.Count > 0)
+                        _cachedEngine = OcrEngine.TryCreateFromLanguage(OcrEngine.AvailableRecognizerLanguages[0]);
                 }
+                catch
+                {
+                    _cachedEngine = null;
+                }
+
+                if (_cachedEngine == null)
+                    _lastEngineFailureUtc = DateTime.UtcNow;
                 return _cachedEngine;
             }
         }
@@ -164,25 +187,33 @@ namespace CloverEventWatcher
             raw.BottomCropOriginY = bottomOriginY;
             raw.LooksBlack = looksBlack;
 
-            if (mode == ChatRegionMode.BottomLeftKingdom && bottomCrop != null)
+            try
             {
-                raw.BottomPreviewOffsetY = 0;
-                raw.CombinedPreviewPng = EncodeBitmapToPng(bottomCrop);
-            }
-            else if (mode == ChatRegionMode.TopLeftJungle && topCrop != null)
-            {
-                raw.BottomPreviewOffsetY = 0;
-                raw.CombinedPreviewPng = EncodeBitmapToPng(topCrop);
-            }
-            else if (topCrop != null && bottomCrop != null)
-            {
-                raw.BottomPreviewOffsetY = topCrop.Height + 4;
-                using (var combined = CombineVerticalPreview(topCrop, bottomCrop))
+                if (mode == ChatRegionMode.BottomLeftKingdom && bottomCrop != null)
                 {
-                    raw.CombinedPreviewPng = EncodeBitmapToPng(combined);
+                    raw.BottomPreviewOffsetY = 0;
+                    raw.CombinedPreviewPng = EncodeBitmapToPng(bottomCrop);
                 }
+                else if (mode == ChatRegionMode.TopLeftJungle && topCrop != null)
+                {
+                    raw.BottomPreviewOffsetY = 0;
+                    raw.CombinedPreviewPng = EncodeBitmapToPng(topCrop);
+                }
+                else if (topCrop != null && bottomCrop != null)
+                {
+                    raw.BottomPreviewOffsetY = topCrop.Height + 4;
+                    using (var combined = CombineVerticalPreview(topCrop, bottomCrop))
+                    {
+                        raw.CombinedPreviewPng = EncodeBitmapToPng(combined);
+                    }
+                }
+                return raw;
             }
-            return raw;
+            catch
+            {
+                raw.Dispose();
+                throw;
+            }
         }
 
         public static async Task<ChatCaptureResult> RecognizeFromRawCropsAsync(RawDualCrop raw)
@@ -232,11 +263,18 @@ namespace CloverEventWatcher
             foreach (var p in allPositioned)
             {
                 merged.Add(p.Text);
+                string section = null;
+                if (!string.IsNullOrEmpty(p.SourceTag))
+                {
+                    int colon = p.SourceTag.IndexOf(':');
+                    section = colon > 0 ? p.SourceTag.Substring(0, colon) : p.SourceTag;
+                }
                 boxes.Add(new OcrLineBox
                 {
                     PreviewMaxX = p.MaxX,
                     PreviewTopY = p.PreviewTopY,
-                    PreviewBottomY = p.PreviewBottomY
+                    PreviewBottomY = p.PreviewBottomY,
+                    CropSection = section
                 });
             }
 
@@ -260,11 +298,19 @@ namespace CloverEventWatcher
             double maxY = double.MinValue;
             double maxX = 0;
             bool foundAny = false;
+            string commonSection = null;
 
             foreach (int idx in sourceLineIndices)
             {
                 if (idx < 0 || idx >= cap.LineBoxes.Count) continue;
                 var b = cap.LineBoxes[idx];
+                if (!string.IsNullOrEmpty(b.CropSection))
+                {
+                    if (commonSection == null)
+                        commonSection = b.CropSection;
+                    else if (!string.Equals(commonSection, b.CropSection, StringComparison.OrdinalIgnoreCase))
+                        return cap.RawCropPng;
+                }
                 if (b.PreviewTopY < minY) minY = b.PreviewTopY;
                 if (b.PreviewBottomY > maxY) maxY = b.PreviewBottomY;
                 if (b.PreviewMaxX > maxX) maxX = b.PreviewMaxX;
@@ -331,7 +377,7 @@ namespace CloverEventWatcher
             }
         }
 
-        private sealed class PositionedOcrLine
+        internal sealed class PositionedOcrLine
         {
             public double CenterY;
             public double MinX;
@@ -448,15 +494,16 @@ namespace CloverEventWatcher
             return positioned;
         }
 
-        private static void MergePositionedLines(List<PositionedOcrLine> target, List<PositionedOcrLine> incoming)
+        internal static void MergePositionedLines(List<PositionedOcrLine> target, List<PositionedOcrLine> incoming)
         {
             foreach (var inc in incoming)
             {
                 // Merge ONLY across different passes/crops at the exact same original vertical Y-band
                 // (tighter on low-res fonts so closely stacked lines never collapse into one!)
-                // and overlapping horizontal X-span. Keeps separate physical lines of identical events intact!
-                int matchIdx = -1;
-                double bestYDiff = double.MaxValue;
+                // and overlapping horizontal X-span. Absorb all overlapped split fragments when a cleaner pass
+                // reads the full row intact so split rows never produce duplicate occurrences.
+                var matchedIndices = new List<int>();
+                int bestExistingScore = int.MinValue;
                 for (int i = 0; i < target.Count; i++)
                 {
                     var ex = target[i];
@@ -470,24 +517,20 @@ namespace CloverEventWatcher
                     bool xOverlap = (ex.MinX <= inc.MaxX + 14.0) && (ex.MaxX >= inc.MinX - 14.0);
                     if (!xOverlap) continue;
 
-                    if (yDiff < bestYDiff)
-                    {
-                        bestYDiff = yDiff;
-                        matchIdx = i;
-                    }
+                    matchedIndices.Add(i);
+                    int s = ScoreOcrQuality(ex.Text);
+                    if (s > bestExistingScore) bestExistingScore = s;
                 }
 
-                if (matchIdx < 0)
+                if (matchedIndices.Count == 0)
                 {
                     target.Add(inc);
                 }
-                else
+                else if (ScoreOcrQuality(inc.Text) > bestExistingScore)
                 {
-                    // Keep whichever pass read a cleaner/more complete line at this physical row
-                    if (ScoreOcrQuality(inc.Text) > ScoreOcrQuality(target[matchIdx].Text))
-                    {
-                        target[matchIdx] = inc;
-                    }
+                    target[matchedIndices[0]] = inc;
+                    for (int m = matchedIndices.Count - 1; m >= 1; m--)
+                        target.RemoveAt(matchedIndices[m]);
                 }
             }
         }
@@ -666,20 +709,25 @@ namespace CloverEventWatcher
             }
         }
 
-        private static Bitmap CropTopLeftChat(Bitmap fullBmp, out int cropY)
+        private static Bitmap CropTopLeftChat(Bitmap fullBmp, double dpiScale, out int cropY)
         {
             int fullW = fullBmp.Width;
             int fullH = fullBmp.Height;
+            double scale = Math.Max(1.0, Math.Min(3.0, dpiScale));
+            int capW = (int)Math.Round(600 * scale);
+            int capH = (int)Math.Round(540 * scale);
+            int minW = (int)Math.Round(340 * scale);
+            int minH = (int)Math.Round(260 * scale);
 
             // Jungle places its taller [Here | Global | Friends] chat window at TOP-LEFT.
-            // Capture down to ~54% height (up to 540px on 1080p) so the newest lines at the bottom are NEVER clipped!
-            cropY = fullH >= 420 ? 36 : 20;
-            int cropW = fullW < 600
+            // Scale pixel clamps by window DPI so 1440p/4K and 150%-200% DPI never clip chat text.
+            cropY = fullH >= (int)(420 * scale) ? (int)Math.Round(36 * scale) : (int)Math.Round(20 * scale);
+            int cropW = fullW < capW
                 ? Math.Min(fullW, (int)(fullW * 0.68))
-                : Math.Min(fullW, Math.Min(600, Math.Max(340, (int)(fullW * 0.48))));
-            int cropH = fullH < 420
+                : Math.Min(fullW, Math.Min(Math.Max(capW, (int)(fullW * 0.48)), Math.Max(minW, (int)(fullW * 0.48))));
+            int cropH = fullH < (int)(420 * scale)
                 ? Math.Min(fullH - cropY, (int)(fullH * 0.68))
-                : Math.Min(fullH - cropY, Math.Min(540, Math.Max(260, (int)(fullH * 0.54))));
+                : Math.Min(fullH - cropY, Math.Min(Math.Max(capH, (int)(fullH * 0.54)), Math.Max(minH, (int)(fullH * 0.54))));
             if (cropH < 40) { cropY = 0; cropH = fullH; }
 
             var cropBmp = new Bitmap(cropW, cropH, PixelFormat.Format32bppArgb);
@@ -698,19 +746,23 @@ namespace CloverEventWatcher
             }
         }
 
-        private static Bitmap CropBottomLeftChat(Bitmap fullBmp, out int cropY)
+        private static Bitmap CropBottomLeftChat(Bitmap fullBmp, double dpiScale, out int cropY)
         {
             int fullW = fullBmp.Width;
             int fullH = fullBmp.Height;
+            double scale = Math.Max(1.0, Math.Min(3.0, dpiScale));
+            int capW = (int)Math.Round(580 * scale);
+            int capH = (int)Math.Round(360 * scale);
+            int minW = (int)Math.Round(310 * scale);
+            int minH = (int)Math.Round(180 * scale);
 
             // 1st Kingdom places chat strictly in the BOTTOM-LEFT corner (x ~0-48%, y ~65-100%).
-            // Excluding the center-bottom HP/Level HUD avoids confusing OCR line detection.
-            int cropW = fullW < 600
+            int cropW = fullW < capW
                 ? Math.Min(fullW, (int)(fullW * 0.64))
-                : Math.Min(fullW, Math.Min(580, Math.Max(310, (int)(fullW * 0.48))));
-            int cropH = fullH < 420
+                : Math.Min(fullW, Math.Min(Math.Max(capW, (int)(fullW * 0.48)), Math.Max(minW, (int)(fullW * 0.48))));
+            int cropH = fullH < (int)(420 * scale)
                 ? Math.Min(fullH, (int)(fullH * 0.52))
-                : Math.Min(fullH, Math.Min(360, Math.Max(180, (int)(fullH * 0.34))));
+                : Math.Min(fullH, Math.Min(Math.Max(capH, (int)(fullH * 0.34)), Math.Max(minH, (int)(fullH * 0.34))));
             cropY = Math.Max(0, fullH - cropH);
 
             var cropBmp = new Bitmap(cropW, cropH, PixelFormat.Format32bppArgb);
@@ -788,6 +840,7 @@ namespace CloverEventWatcher
                 return false;
             }
 
+            double dpiScale = NativeMethods.GetWindowDpiScale(hwnd);
             using (var fullBmp = new Bitmap(fullW, fullH, PixelFormat.Format32bppArgb))
             {
                 bool ok;
@@ -797,14 +850,45 @@ namespace CloverEventWatcher
                     try
                     {
                         ok = NativeMethods.PrintWindow(hwnd, hdc, NativeMethods.PW_CLIENTONLY | NativeMethods.PW_RENDERFULLCONTENT);
-                        if (!ok)
-                        {
-                            ok = NativeMethods.PrintWindow(hwnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
-                        }
                     }
                     finally
                     {
                         g.ReleaseHdc(hdc);
+                    }
+                }
+
+                if (!ok)
+                {
+                    // Fallback without PW_CLIENTONLY: capture full window bounds and crop the exact client area
+                    // so title bar/borders never shift or clip bottom-left 1st Kingdom chat lines.
+                    NativeMethods.RECT winRect;
+                    NativeMethods.POINT clientOrigin = new NativeMethods.POINT { X = 0, Y = 0 };
+                    if (NativeMethods.GetWindowRect(hwnd, out winRect) &&
+                        NativeMethods.ClientToScreen(hwnd, ref clientOrigin))
+                    {
+                        int winW = winRect.Right - winRect.Left;
+                        int winH = winRect.Bottom - winRect.Top;
+                        if (winW >= fullW && winH >= fullH)
+                        {
+                            using (var winBmp = new Bitmap(winW, winH, PixelFormat.Format32bppArgb))
+                            {
+                                using (var wg = Graphics.FromImage(winBmp))
+                                {
+                                    IntPtr whdc = wg.GetHdc();
+                                    try { ok = NativeMethods.PrintWindow(hwnd, whdc, NativeMethods.PW_RENDERFULLCONTENT); }
+                                    finally { wg.ReleaseHdc(whdc); }
+                                }
+                                if (ok)
+                                {
+                                    int offX = Math.Max(0, Math.Min(winW - fullW, clientOrigin.X - winRect.Left));
+                                    int offY = Math.Max(0, Math.Min(winH - fullH, clientOrigin.Y - winRect.Top));
+                                    using (var g = Graphics.FromImage(fullBmp))
+                                    {
+                                        g.DrawImage(winBmp, new Rectangle(0, 0, fullW, fullH), new Rectangle(offX, offY, fullW, fullH), GraphicsUnit.Pixel);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -818,18 +902,18 @@ namespace CloverEventWatcher
                 {
                     if (mode == ChatRegionMode.BottomLeftKingdom)
                     {
-                        bottomCrop = CropBottomLeftChat(fullBmp, out bottomOriginY);
+                        bottomCrop = CropBottomLeftChat(fullBmp, dpiScale, out bottomOriginY);
                         looksBlack = CheckIsMostlyBlack(bottomCrop);
                     }
                     else if (mode == ChatRegionMode.TopLeftJungle)
                     {
-                        topCrop = CropTopLeftChat(fullBmp, out topOriginY);
+                        topCrop = CropTopLeftChat(fullBmp, dpiScale, out topOriginY);
                         looksBlack = CheckIsMostlyBlack(topCrop);
                     }
                     else
                     {
-                        topCrop = CropTopLeftChat(fullBmp, out topOriginY);
-                        bottomCrop = CropBottomLeftChat(fullBmp, out bottomOriginY);
+                        topCrop = CropTopLeftChat(fullBmp, dpiScale, out topOriginY);
+                        bottomCrop = CropBottomLeftChat(fullBmp, dpiScale, out bottomOriginY);
                         looksBlack = CheckIsMostlyBlack(topCrop) && CheckIsMostlyBlack(bottomCrop);
                     }
                     return true;
@@ -1438,7 +1522,7 @@ namespace CloverEventWatcher
                     writer.WriteBytes(pngBytes);
                     await AwaitOp(writer.StoreAsync()).ConfigureAwait(false);
                     await AwaitOp(writer.FlushAsync()).ConfigureAwait(false);
-                    writer.DetachStream();
+                    using (var detached = writer.DetachStream()) { }
                 }
 
                 ras.Seek(0);
@@ -1550,38 +1634,48 @@ namespace CloverEventWatcher
         {
             // Manual TaskCompletionSource bridge is required because zero-SDK csc.exe binds to
             // System32\WinMetadata\Windows.Foundation.winmd instead of Windows.winmd (AsTask identity mismatch).
-            var tcs = new TaskCompletionSource<T>();
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (op.Status == AsyncStatus.Completed)
             {
                 try { tcs.TrySetResult(op.GetResults()); }
                 catch (Exception ex) { tcs.TrySetException(ex); }
+                finally { try { op.Close(); } catch { } }
                 return tcs.Task;
             }
             if (op.Status == AsyncStatus.Canceled)
             {
                 tcs.TrySetCanceled();
+                try { op.Close(); } catch { }
                 return tcs.Task;
             }
             if (op.Status == AsyncStatus.Error)
             {
                 tcs.TrySetException(op.ErrorCode ?? new Exception("WinRT async operation failed."));
+                try { op.Close(); } catch { }
                 return tcs.Task;
             }
 
             op.Completed = (info, status) =>
             {
-                if (status == AsyncStatus.Completed)
+                try
                 {
-                    try { tcs.TrySetResult(info.GetResults()); }
-                    catch (Exception ex) { tcs.TrySetException(ex); }
+                    if (status == AsyncStatus.Completed)
+                    {
+                        try { tcs.TrySetResult(info.GetResults()); }
+                        catch (Exception ex) { tcs.TrySetException(ex); }
+                    }
+                    else if (status == AsyncStatus.Canceled)
+                    {
+                        tcs.TrySetCanceled();
+                    }
+                    else
+                    {
+                        tcs.TrySetException(info.ErrorCode ?? new Exception("WinRT async operation failed."));
+                    }
                 }
-                else if (status == AsyncStatus.Canceled)
+                finally
                 {
-                    tcs.TrySetCanceled();
-                }
-                else
-                {
-                    tcs.TrySetException(info.ErrorCode ?? new Exception("WinRT async operation failed."));
+                    try { info.Close(); } catch { }
                 }
             };
             return tcs.Task;

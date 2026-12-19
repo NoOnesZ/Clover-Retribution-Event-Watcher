@@ -32,9 +32,19 @@ namespace CloverEventWatcher
         private readonly object _stateLock = new object();
         private readonly SemaphoreSlim _scanGate = new SemaphoreSlim(1, 1);
 
+        private sealed class MapChangeRetryState
+        {
+            public string TransitionKey;
+            public int FailureCount;
+            public DateTime NextRetryUtc;
+        }
+
         private List<ExtensionInstanceSnapshot> _latestInstances = new List<ExtensionInstanceSnapshot>();
+        private readonly Dictionary<int, MapChangeRetryState> _mapChangeRetries = new Dictionary<int, MapChangeRetryState>();
         private Timer _scanTimer;
         private int _activeTimerSeconds;
+        private int _sessionEpoch;
+        private CancellationTokenSource _watcherCts;
         private DateTime _nextAutoPeekUtc = DateTime.UtcNow.AddSeconds(15);
         private volatile bool _watcherRunning;
         private volatile bool _disposed;
@@ -73,27 +83,36 @@ namespace CloverEventWatcher
 
         public UIElement CreateView()
         {
-            if (_view == null)
-                _view = new CloverView(this);
-            return _view;
+            lock (_stateLock)
+            {
+                if (_disposed) return null;
+                if (_view == null)
+                    _view = new CloverView(this);
+                return _view;
+            }
         }
 
         public void OnActiveChanged(bool isSelectedInUi)
         {
-            if (isSelectedInUi && _view != null)
-                _view.RefreshInstancesFromExtension();
+            CloverView view;
+            lock (_stateLock) view = _disposed ? null : _view;
+            if (isSelectedInUi && view != null)
+                view.RefreshInstancesFromExtension();
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            StopWatcher();
-            if (_view != null)
+            CloverView viewToDetach;
+            lock (_stateLock)
             {
-                _view.Detach();
+                if (_disposed) return;
+                _disposed = true;
+                viewToDetach = _view;
                 _view = null;
             }
+            StopWatcher();
+            if (viewToDetach != null)
+                viewToDetach.Detach();
             if (_host != null)
             {
                 _host.InstancesUpdated -= OnHostInstancesUpdated;
@@ -121,7 +140,10 @@ namespace CloverEventWatcher
             }
 
             if (!string.IsNullOrWhiteSpace(_configPath))
-                toSave.Save(_configPath);
+            {
+                try { toSave.Save(_configPath); }
+                catch (Exception ex) { EmitLog("Config save error: " + ex.Message); }
+            }
             if (needTimerReset)
                 RestartScanTimer();
         }
@@ -177,12 +199,18 @@ namespace CloverEventWatcher
         internal void StartWatcher()
         {
             int intervalSec;
+            CancellationTokenSource oldCts;
             lock (_stateLock)
             {
                 if (_disposed || _watcherRunning) return;
                 _watcherRunning = true;
+                _sessionEpoch++;
+                oldCts = _watcherCts;
+                _watcherCts = new CancellationTokenSource();
+                _mapChangeRetries.Clear();
                 intervalSec = Math.Max(2, Math.Min(60, _config.ScanIntervalSeconds));
             }
+            if (oldCts != null) { try { oldCts.Cancel(); oldCts.Dispose(); } catch { } }
             _notifier.ResetBaselines();
             _logTracker.ResetTrackedPlaces();
             _nextAutoPeekUtc = DateTime.UtcNow.AddSeconds(8);
@@ -195,21 +223,35 @@ namespace CloverEventWatcher
         internal void StopWatcher()
         {
             Timer toDispose;
+            CancellationTokenSource ctsToCancel;
             bool wasRunning;
             lock (_stateLock)
             {
                 wasRunning = _watcherRunning;
                 _watcherRunning = false;
+                _sessionEpoch++;
                 toDispose = _scanTimer;
                 _scanTimer = null;
                 _activeTimerSeconds = 0;
+                ctsToCancel = _watcherCts;
+                _watcherCts = null;
+                _mapChangeRetries.Clear();
             }
+            if (ctsToCancel != null) { try { ctsToCancel.Cancel(); ctsToCancel.Dispose(); } catch { } }
             if (toDispose != null) toDispose.Dispose();
             if (wasRunning && !_disposed)
             {
                 EmitLog("Event Watcher stopped.");
                 if (_host != null) _host.Log("INFO", "Event Watcher stopped.");
                 RaiseWatcherStateChanged(false);
+            }
+        }
+
+        private bool IsSessionActive(int expectedEpoch, CancellationToken ct)
+        {
+            lock (_stateLock)
+            {
+                return _watcherRunning && !_disposed && _sessionEpoch == expectedEpoch && !ct.IsCancellationRequested;
             }
         }
 
@@ -306,6 +348,11 @@ namespace CloverEventWatcher
             lock (_stateLock) _latestInstances = list;
 
             var activePids = new HashSet<int>(list.Select(x => x.ProcessId));
+            lock (_stateLock)
+            {
+                foreach (int dead in _mapChangeRetries.Keys.Where(k => !activePids.Contains(k)).ToList())
+                    _mapChangeRetries.Remove(dead);
+            }
             _logTracker.PruneExitedPids(activePids);
             _notifier.PruneExitedPids(activePids);
 
@@ -337,13 +384,21 @@ namespace CloverEventWatcher
             bool entered = false;
             try
             {
-                if (!_watcherRunning || _disposed) return;
+                int epoch;
+                CancellationToken ct;
+                lock (_stateLock)
+                {
+                    if (!_watcherRunning || _disposed || _watcherCts == null) return;
+                    epoch = _sessionEpoch;
+                    ct = _watcherCts.Token;
+                }
                 entered = _scanGate.Wait(0);
                 if (!entered) return;
-                if (!_watcherRunning || _disposed) return;
-                await ExecuteScanCycleAsync().ConfigureAwait(false);
+                if (!IsSessionActive(epoch, ct)) return;
+                await ExecuteScanCycleAsync(epoch, ct).ConfigureAwait(false);
             }
             catch (ObjectDisposedException) { }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 EmitLog("Scan error: " + ex.Message);
@@ -362,10 +417,14 @@ namespace CloverEventWatcher
             return cap != null && cap.Captured && !cap.LooksBlack && cap.OcrLines != null;
         }
 
-        private async Task ExecuteScanCycleAsync()
+        private async Task ExecuteScanCycleAsync(int epoch, CancellationToken ct)
         {
             var cfg = GetConfigSnapshot();
             var all = GetLatestInstances();
+            // Reserve log files for ALL live Roblox instances (including Main when WatchMainToo=false)
+            // so AFK scouts never bind to Main's log file.
+            _logTracker.ReserveLogsForAllInstances(all);
+
             var targets = all.Where(x =>
                 x != null &&
                 !x.IsDisconnected &&
@@ -374,16 +433,13 @@ namespace CloverEventWatcher
 
             if (targets.Count == 0) return;
 
-            // Verify real user idle ONCE for the entire Auto-Peek batch so Scout #1's synthetic
-            // SendInput never starves Scout #2+ inside the same cycle.
             bool peekDue = cfg.AutoPeekEnabled && DateTime.UtcNow >= _nextAutoPeekUtc;
-            bool userIdleForPeekBatch = peekDue && _host != null && !_host.IsUserPhysicallyActive(15000);
             bool peekedAny = false;
             string webhook = GetEffectiveWebhookUrl(cfg);
 
             foreach (var inst in targets)
             {
-                if (!_watcherRunning || _disposed) return;
+                if (!IsSessionActive(epoch, ct)) return;
 
                 string prevPlaceId;
                 var server = _logTracker.GetServerInfoForInstance(inst.ProcessId, inst.StartTimeUtc, out prevPlaceId, updateTrackedPlace: false);
@@ -393,33 +449,83 @@ namespace CloverEventWatcher
                 {
                     if (cfg.AlertOnMapChange && !string.IsNullOrEmpty(prevPlaceId) && !string.Equals(prevPlaceId, placeId, StringComparison.Ordinal))
                     {
-                        bool isLib = string.Equals(placeId, RobloxServerInfo.CloverLibraryPlaceId, StringComparison.Ordinal);
-                        string moveMsg = string.Format("{0} moved from Place {1} to {2}{3}.",
-                            inst.Label, prevPlaceId, placeId, isLib ? " (Clover Library)" : "");
-                        EmitLog(moveMsg);
-                        if (_host != null)
+                        string transKey = prevPlaceId + "->" + placeId;
+                        bool shouldNotifyLocal = false;
+                        bool shouldSendWebhook = false;
+                        lock (_stateLock)
                         {
-                            _host.Log("WARN", moveMsg);
-                            _host.ShowNotification("Clover — Map Change", moveMsg, true);
+                            MapChangeRetryState retryState;
+                            if (!_mapChangeRetries.TryGetValue(inst.ProcessId, out retryState) ||
+                                !string.Equals(retryState.TransitionKey, transKey, StringComparison.Ordinal))
+                            {
+                                retryState = new MapChangeRetryState { TransitionKey = transKey, FailureCount = 0, NextRetryUtc = DateTime.MinValue };
+                                _mapChangeRetries[inst.ProcessId] = retryState;
+                                shouldNotifyLocal = true;
+                                shouldSendWebhook = true;
+                            }
+                            else if (DateTime.UtcNow >= retryState.NextRetryUtc)
+                            {
+                                shouldSendWebhook = true;
+                            }
+                        }
+
+                        if (shouldNotifyLocal)
+                        {
+                            bool isLib = string.Equals(placeId, RobloxServerInfo.CloverLibraryPlaceId, StringComparison.Ordinal);
+                            string moveMsg = string.Format("{0} moved from Place {1} to {2}{3}.",
+                                inst.Label, prevPlaceId, placeId, isLib ? " (Clover Library)" : "");
+                            EmitLog(moveMsg);
+                            if (_host != null)
+                            {
+                                _host.Log("WARN", moveMsg);
+                                _host.ShowNotification("Clover — Map Change", moveMsg, true);
+                            }
                         }
 
                         if (!string.IsNullOrEmpty(webhook))
                         {
-                            var mapServer = server ?? new RobloxServerInfo { PlaceId = placeId };
-                            var mapRes = await _notifier.SendMapChangeAlertAsync(webhook, cfg.PingText, inst, prevPlaceId, mapServer, cfg.PrivateServerCode).ConfigureAwait(false);
-                            if (mapRes.Sent || mapRes.SkippedAsDuplicate)
-                                _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
-                            else
-                                EmitLog("Discord map-change error: " + mapRes.Message);
+                            if (shouldSendWebhook)
+                            {
+                                var mapServer = server ?? new RobloxServerInfo { PlaceId = placeId };
+                                var mapRes = await _notifier.SendMapChangeAlertAsync(webhook, cfg.PingText, inst, prevPlaceId, mapServer, cfg.PrivateServerCode, ct).ConfigureAwait(false);
+                                if (!IsSessionActive(epoch, ct)) return;
+
+                                if (mapRes.Sent || mapRes.SkippedAsDuplicate || mapRes.IsPermanentFailure)
+                                {
+                                    _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
+                                    lock (_stateLock) _mapChangeRetries.Remove(inst.ProcessId);
+                                    if (!mapRes.Sent && !mapRes.SkippedAsDuplicate)
+                                        EmitLog("Discord map-change error (stopped retrying): " + mapRes.Message);
+                                }
+                                else
+                                {
+                                    bool giveUp = false;
+                                    lock (_stateLock)
+                                    {
+                                        MapChangeRetryState retryState;
+                                        if (_mapChangeRetries.TryGetValue(inst.ProcessId, out retryState))
+                                        {
+                                            retryState.FailureCount++;
+                                            retryState.NextRetryUtc = DateTime.UtcNow.AddSeconds(30);
+                                            giveUp = retryState.FailureCount >= 3;
+                                            if (giveUp) _mapChangeRetries.Remove(inst.ProcessId);
+                                        }
+                                    }
+                                    if (giveUp) _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
+                                    EmitLog("Discord map-change error: " + mapRes.Message);
+                                }
+                            }
                         }
                         else
                         {
                             _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
+                            lock (_stateLock) _mapChangeRetries.Remove(inst.ProcessId);
                         }
                     }
                     else
                     {
                         _logTracker.CommitTrackedPlace(inst.ProcessId, placeId);
+                        lock (_stateLock) _mapChangeRetries.Remove(inst.ProcessId);
                     }
                 }
 
@@ -428,22 +534,33 @@ namespace CloverEventWatcher
                     continue;
 
                 ChatCaptureResult cap = null;
-                bool canPeekThis = userIdleForPeekBatch && inst.IsAfkSaver && !inst.IsDocked && _host != null;
+                bool peekCompletedForPid = false;
+                bool canPeekThis = peekDue && inst.IsAfkSaver && !inst.IsDocked && _host != null &&
+                    !_host.IsUserPhysicallyActive(15000);
                 if (canPeekThis)
                 {
+                    if (!IsSessionActive(epoch, ct)) return;
                     RawDualCrop rawCrop = null;
                     try
                     {
-                        bool borrowed = _host.TryBorrowInstanceFocus(inst.ProcessId, "Clover AutoPeek", 0, canContinue =>
+                        // Pass real minIdleMs=15000: RoMulti's BorrowWindowFocus preserves pre-borrow idle across
+                        // synthetic SendInput, while immediately aborting if the user returned during an earlier scout.
+                        bool borrowed = _host.TryBorrowInstanceFocus(inst.ProcessId, "Clover AutoPeek", 15000, canContinue =>
                         {
-                            rawCrop = WakeChatAndCaptureRaw(inst.WindowHandle, placeId, canContinue);
+                            if (!IsSessionActive(epoch, ct)) return false;
+                            rawCrop = WakeChatAndCaptureRaw(inst.WindowHandle, placeId, () => IsSessionActive(epoch, ct) && (canContinue == null || canContinue()));
                             return rawCrop != null && rawCrop.HasFrame;
                         });
+                        if (!IsSessionActive(epoch, ct)) return;
                         if (borrowed && rawCrop != null && rawCrop.HasFrame)
                         {
                             cap = await ChatOcrEngine.RecognizeFromRawCropsAsync(rawCrop).ConfigureAwait(false);
+                            if (!IsSessionActive(epoch, ct)) return;
                             if (cap != null && cap.Captured && !cap.LooksBlack)
+                            {
                                 peekedAny = true;
+                                peekCompletedForPid = true;
+                            }
                         }
                     }
                     finally
@@ -454,8 +571,10 @@ namespace CloverEventWatcher
 
                 if (cap == null)
                 {
+                    if (!IsSessionActive(epoch, ct)) return;
                     bool pokeHover = cfg.BackgroundChatHover && !NativeMethods.IsIconic(inst.WindowHandle);
                     cap = await ChatOcrEngine.CaptureAndReadWindowAsync(inst.WindowHandle, pokeHover, placeId).ConfigureAwait(false);
+                    if (!IsSessionActive(epoch, ct)) return;
                 }
 
                 if (!ShouldProcessCaptureForBaseline(cap))
@@ -471,7 +590,9 @@ namespace CloverEventWatcher
                     inst.ProcessId, jobId, timeline, visible,
                     waitForAutoPeekBaseline: waitForPeekBaseline,
                     initializedBaseline: out initBase,
-                    baselineEventCount: out baseCount);
+                    baselineEventCount: out baseCount,
+                    autoPeekAttempted: peekCompletedForPid,
+                    autoPeekIntervalSeconds: cfg.AutoPeekIntervalSeconds);
 
                 if (initBase)
                 {
@@ -481,6 +602,7 @@ namespace CloverEventWatcher
 
                 foreach (var ev in newEvents)
                 {
+                    if (!IsSessionActive(epoch, ct)) return;
                     if (ev.EffectiveLevel == EventAlertLevel.Ignore) continue;
                     if (!string.IsNullOrEmpty(jobId) &&
                         _notifier.IsDuplicateOnSameServerAndRecord(jobId, ev.DedupeKey, inst.ProcessId, recordIfNew: false))
@@ -502,7 +624,9 @@ namespace CloverEventWatcher
                         var res = await _notifier.SendEventAlertAsync(
                             webhook, cfg.PingText, ev, inst, server, img,
                             skipTimeDedupe: true,
-                            privateServerCode: cfg.PrivateServerCode).ConfigureAwait(false);
+                            privateServerCode: cfg.PrivateServerCode,
+                            cancellationToken: ct).ConfigureAwait(false);
+                        if (!IsSessionActive(epoch, ct)) return;
                         if (res.Sent)
                         {
                             if (!string.IsNullOrEmpty(jobId))
@@ -520,7 +644,7 @@ namespace CloverEventWatcher
                 }
             }
 
-            if (peekDue)
+            if (peekDue && IsSessionActive(epoch, ct))
             {
                 _nextAutoPeekUtc = DateTime.UtcNow.AddSeconds(peekedAny ? cfg.AutoPeekIntervalSeconds : 20);
             }
@@ -591,6 +715,20 @@ namespace CloverEventWatcher
             if (!NativeMethods.GetCursorPos(out actual) ||
                 Math.Abs(actual.X - targetX) > 2 || Math.Abs(actual.Y - targetY) > 2)
                 return false;
+
+            // Verify the point is not covered by an Always-On-Top window belonging to another app.
+            IntPtr hitHwnd = NativeMethods.WindowFromPoint(actual);
+            if (hitHwnd == IntPtr.Zero) return false;
+            IntPtr hitRoot = NativeMethods.GetAncestor(hitHwnd, NativeMethods.GA_ROOT);
+            if (hitRoot == IntPtr.Zero) hitRoot = hitHwnd;
+            if (hitRoot != hwnd)
+            {
+                uint targetPid, hitPid;
+                if (NativeMethods.GetWindowThreadProcessId(hwnd, out targetPid) == 0 ||
+                    NativeMethods.GetWindowThreadProcessId(hitRoot, out hitPid) == 0 ||
+                    targetPid != hitPid)
+                    return false;
+            }
 
             if (canContinue != null && !canContinue()) return false;
             var inputs = new[]

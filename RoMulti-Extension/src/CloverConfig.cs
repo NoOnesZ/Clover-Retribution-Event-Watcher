@@ -155,7 +155,8 @@ namespace CloverEventWatcher
             if (EventLevels != null && EventLevels.TryGetValue(rule.Id, out val))
             {
                 EventAlertLevel parsed;
-                if (Enum.TryParse<EventAlertLevel>(val, true, out parsed))
+                if (Enum.TryParse<EventAlertLevel>(val, true, out parsed) &&
+                    Enum.IsDefined(typeof(EventAlertLevel), parsed))
                     return parsed;
             }
             return rule.DefaultLevel;

@@ -29,6 +29,11 @@ namespace CloverEventWatcher
             Run("RobloxLogTracker parses join/disconnect lines and handles tracked place reset", TestRobloxLogTrackerParsingAndPlaces);
             Run("NormalizeVirtualScreenPoint clamps out-of-range coordinates and CropEventBox guards wide DualAuto span", TestCoordinateClampAndEventBoxCrop);
             Run("CloverView preserves non-preset scan intervals and detaches cleanly on Dispose", TestCloverViewCustomIntervalAndDetach);
+            Run("DiscordNotifier chrome line does not suppress 2nd spawn and server-hop re-arms baseline safely", TestChromeReplayAndServerHopBaseline);
+            Run("DiscordNotifier readable player chat, Auto-Peek baseline gating, lowercase mentions, and 15s Retry-After cap", TestReadableChatAutoPeekAndRetry);
+            Run("ChatOcrEngine MergePositionedLines absorbs split fragments and CropEventBox rejects mixed Top/Bottom sections", TestMergeFragmentsAndMixedCropSections);
+            Run("RobloxLogTracker incremental stream tailing and multi-instance log reservation", TestIncrementalLogTailAndReservation);
+            Run("EventCatalog tag-less 7 Stars, 3-line despawn, word-boundary off, null SameBroadcastText, and enum validation", TestCatalogAndConfigEdgeCases);
             return _failures == 0 ? 0 : 1;
         }
 
@@ -289,6 +294,176 @@ namespace CloverEventWatcher
             th.Start();
             th.Join();
             if (uiErr != null) throw uiErr;
+        }
+
+        private static void TestChromeReplayAndServerHopBaseline()
+        {
+            var notifier = new DiscordNotifier();
+            var cfg = new CloverConfig();
+            DateTime t0 = new DateTime(2026, 12, 13, 1, 0, 0, DateTimeKind.Utc);
+            bool initBase;
+            int baseCount;
+
+            // Baseline with 1st Devil Rift + static bottom chat chrome
+            List<string> tl1;
+            var vis1 = EventCatalog.MatchAllOccurrences(new[]
+            {
+                "[Event] Something feels off...",
+                "To chat click here or press '/' key"
+            }, cfg, out tl1);
+            var e1 = notifier.FilterNewOccurrencesForPid(700, "jobA", tl1, vis1, false, out initBase, out baseCount, t0);
+            Assert(initBase && e1.Count == 0, "Expected initial baseline to suppress existing Devil Rift");
+
+            // 5 consecutive scans of normal chat (Devil Rift scrolled off, chrome remains at bottom) -> lowers VisibleCount to 0
+            List<string> tlChat;
+            var visChat = EventCatalog.MatchAllOccurrences(new[]
+            {
+                "PlayerOne: trading grimoire",
+                "To chat click here or press '/' key"
+            }, cfg, out tlChat);
+            for (int i = 1; i <= 5; i++)
+            {
+                notifier.FilterNewOccurrencesForPid(700, "jobA", tlChat, visChat, false, out initBase, out baseCount, t0.AddSeconds(10 * i));
+            }
+
+            // 2nd Devil Rift spawns 5 minutes later, physically ABOVE the persistent chat chrome
+            List<string> tl2;
+            var vis2 = EventCatalog.MatchAllOccurrences(new[]
+            {
+                "PlayerTwo: nice",
+                "[Event] Something feels off...",
+                "To chat click here or press '/' key"
+            }, cfg, out tl2);
+            var e2 = notifier.FilterNewOccurrencesForPid(700, "jobA", tl2, vis2, false, out initBase, out baseCount, t0.AddMinutes(5));
+            Assert(!initBase && e2.Count == 1 && e2[0].Rule.Id == "devil_rift",
+                "Expected 2nd Devil Rift above static chat chrome to emit, got " + e2.Count);
+
+            // Server hop to jobB while Server A's old Devil Rift is still visible -> MUST re-arm baseline instead of false alert!
+            var eHop = notifier.FilterNewOccurrencesForPid(700, "jobB", tl2, vis2, false, out initBase, out baseCount, t0.AddMinutes(6));
+            Assert(initBase && eHop.Count == 0,
+                "Expected server hop with still-rendered Server A chat to re-arm baseline without re-alerting");
+        }
+
+        private static void TestReadableChatAutoPeekAndRetry()
+        {
+            var notifier = new DiscordNotifier();
+            DateTime t0 = new DateTime(2026, 12, 13, 2, 0, 0, DateTimeKind.Utc);
+            bool initBase;
+            int baseCount;
+
+            // With waitForAutoPeekBaseline=true and NO peek completed yet, 80s of faded empty chat must NOT arm empty baseline
+            notifier.FilterNewOccurrencesForPid(800, "job1", new List<string>(), new List<MatchedEvent>(), true, out initBase, out baseCount, t0, autoPeekAttempted: false);
+            notifier.FilterNewOccurrencesForPid(800, "job1", new List<string>(), new List<MatchedEvent>(), true, out initBase, out baseCount, t0.AddSeconds(85), autoPeekAttempted: false);
+            Assert(!initBase, "Expected Auto-Peek baseline NOT to arm empty at 85s before any peek ran");
+
+            // Once an Auto-Peek actually runs and sees empty chat, baseline arms cleanly
+            notifier.FilterNewOccurrencesForPid(800, "job1", new List<string>(), new List<MatchedEvent>(), true, out initBase, out baseCount, t0.AddSeconds(90), autoPeekAttempted: true);
+            Assert(initBase && baseCount == 0, "Expected Auto-Peek baseline to arm once a peek succeeded");
+
+            Assert(EventCatalog.IsReadableChatMessageLine("Alice: hello world"), "Expected player chat recognized as readable");
+            Assert(EventCatalog.IsReadableChatMessageLine("[Raid] Boss raid starting!"), "Expected [Raid] recognized as readable");
+            Assert(!EventCatalog.IsReadableChatMessageLine("To chat click here or press '/' key"), "Expected chrome rejected as non-readable");
+
+            Assert(DiscordNotifier.NormalizePingText("@EVERYONE") == "@everyone", "Expected @EVERYONE lowercased");
+            Assert(DiscordNotifier.NormalizePingText("@HERE") == "@here", "Expected @HERE lowercased");
+            Assert(DiscordNotifier.ComputeRetryDelayMs(1, TimeSpan.FromSeconds(12)) == 12000, "Expected 12s Retry-After respected up to 15s cap");
+            Assert(DiscordNotifier.ComputeRetryDelayMs(1, TimeSpan.FromSeconds(30)) == 15000, "Expected 30s Retry-After capped at 15s");
+        }
+
+        private static void TestMergeFragmentsAndMixedCropSections()
+        {
+            var target = new List<ChatOcrEngine.PositionedOcrLine>
+            {
+                new ChatOcrEngine.PositionedOcrLine { CenterY = 100, MinX = 10, MaxX = 65, LineHeight = 14, Text = "[Event]", SourceTag = "bot:p1" },
+                new ChatOcrEngine.PositionedOcrLine { CenterY = 101, MinX = 72, MaxX = 240, LineHeight = 14, Text = "Something feels off...", SourceTag = "bot:p1" }
+            };
+            var incoming = new List<ChatOcrEngine.PositionedOcrLine>
+            {
+                new ChatOcrEngine.PositionedOcrLine { CenterY = 100, MinX = 10, MaxX = 242, LineHeight = 14, Text = "[Event] Something feels off...", SourceTag = "bot:p2" }
+            };
+            ChatOcrEngine.MergePositionedLines(target, incoming);
+            Assert(target.Count == 1 && target[0].Text == "[Event] Something feels off...",
+                "Expected full row from p2 to absorb both split fragments from p1, got count=" + target.Count);
+
+            byte[] png;
+            using (var bmp = new System.Drawing.Bitmap(200, 300, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var ms = new MemoryStream())
+            {
+                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                png = ms.ToArray();
+            }
+            var mixedCap = new ChatCaptureResult
+            {
+                Captured = true,
+                RawCropPng = png,
+                LineBoxes = new List<OcrLineBox>
+                {
+                    new OcrLineBox { PreviewMaxX = 150, PreviewTopY = 120, PreviewBottomY = 134, CropSection = "top" },
+                    new OcrLineBox { PreviewMaxX = 150, PreviewTopY = 155, PreviewBottomY = 169, CropSection = "bot" }
+                }
+            };
+            byte[] mixedRes = ChatOcrEngine.CropEventBoxFromCapture(mixedCap, new[] { 0, 1 });
+            Assert(object.ReferenceEquals(mixedRes, png),
+                "Expected mixed Top+Bottom CropSection indices (even <=160px apart) to fall back to RawCropPng");
+        }
+
+        private static void TestIncrementalLogTailAndReservation()
+        {
+            string logDir = Path.Combine(_workRoot, "inc-logs-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(logDir);
+            DateTime t0 = DateTime.UtcNow.AddSeconds(-20);
+            string tsMain = t0.ToString("yyyyMMdd'T'HHmmss'Z'");
+            string tsScout = t0.AddSeconds(2).ToString("yyyyMMdd'T'HHmmss'Z'");
+            string mainLog = Path.Combine(logDir, "0.750_" + tsMain + "_Player_MAIN_last.log");
+            string scoutLog = Path.Combine(logDir, "0.750_" + tsScout + "_Player_SCOUT_last.log");
+
+            File.WriteAllText(mainLog, "! Joining game 'aaaa-1111' place 14891672511\r\n");
+            File.WriteAllText(scoutLog, "! Joining game 'bbbb-2222' place 14839995292\r\n");
+
+            var tracker = new RobloxLogTracker();
+            string prev;
+            var mainInfo = tracker.GetServerInfoForInstance(100, t0, out prev, updateTrackedPlace: true, logsDirOverride: logDir);
+            var scoutInfo = tracker.GetServerInfoForInstance(200, t0.AddSeconds(2), out prev, updateTrackedPlace: true, logsDirOverride: logDir);
+            Assert(mainInfo != null && mainInfo.PlaceId == "14891672511", "Expected Main bound to Main log");
+            Assert(scoutInfo != null && scoutInfo.PlaceId == "14839995292", "Expected Scout bound to Scout log");
+
+            // Append a teleport to Jungle in scoutLog -> incremental stream read detects it without stale metadata
+            File.AppendAllText(scoutLog, "! Joining game 'cccc-3333' place 140627118796712\r\n");
+            var scoutAfter = tracker.GetServerInfoForInstance(200, t0.AddSeconds(2), out prev, updateTrackedPlace: false, logsDirOverride: logDir);
+            Assert(scoutAfter != null && scoutAfter.PlaceId == "140627118796712" && prev == "14839995292",
+                "Expected incremental tail to detect map change to Jungle");
+        }
+
+        private static void TestCatalogAndConfigEdgeCases()
+        {
+            var cfg = new CloverConfig();
+
+            // Tag-less 7 Stars starting with "As seven stars..."
+            var star7 = EventCatalog.MatchLines(new[] { "As seven stars converge, the heavens themselves pause" }, cfg);
+            Assert(star7.Count == 1 && star7[0].Rule.Id == "star_7", "Expected tag-less 7 Stars to match star_7");
+
+            // 3-line wrapped despawn message on narrow AFK window must be suppressed
+            var despawn3 = EventCatalog.MatchLines(new[]
+            {
+                "[Event] Khamsin, the Sand Sage,",
+                "ruler of the burning dunes,",
+                "has been defeated!"
+            }, cfg);
+            Assert(despawn3.Count == 0, "Expected 3-line wrapped despawn to be suppressed, got " + despawn3.Count);
+
+            // Word-boundary check on short token "off": "offering" must NOT false-match devil_rift
+            var notRift = EventCatalog.MatchLines(new[] { "[Event] Something special is offering rewards in the plaza." }, cfg);
+            Assert(!notRift.Any(m => m.Rule.Id == "devil_rift"), "Expected 'offering' NOT to false-match devil_rift");
+
+            // Null safety in SameBroadcastText
+            Assert(!EventCatalog.SameBroadcastText(null, null), "Expected SameBroadcastText(null, null) == false");
+
+            // Undefined numeric enum string in EventLevels must fall back to DefaultLevel
+            var badEnumCfg = new CloverConfig();
+            badEnumCfg.EventLevels["khamsin"] = "999";
+            var khamsin = EventCatalog.Rules.First(r => r.Id == "khamsin");
+            Assert(badEnumCfg.GetEffectiveLevel(khamsin) == khamsin.DefaultLevel,
+                "Expected undefined numeric enum string '999' to fall back to rule DefaultLevel");
         }
 
         private static void TestConfigCaseInsensitiveAndCloneIsolation()

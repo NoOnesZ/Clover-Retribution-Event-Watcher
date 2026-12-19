@@ -40,7 +40,7 @@ namespace CloverEventWatcher
         private Image _capturePreviewImage;
         private TextBlock _captureStatusText;
         private TextBox _captureOcrBox;
-        private bool _detached;
+        private volatile bool _detached;
         private readonly Action<string> _onActivityLogged;
         private readonly Action<bool> _onWatcherStateChanged;
         private readonly Action<IReadOnlyList<ExtensionInstanceSnapshot>> _onInstancesRefreshed;
@@ -654,19 +654,23 @@ namespace CloverEventWatcher
 
         private void OnImportLegacyConfig()
         {
+            if (_detached) return;
             var ofd = new OpenFileDialog
             {
                 Title = "Select legacy romulti-config.json",
                 Filter = "JSON Config (*.json)|*.json"
             };
-            if (ofd.ShowDialog() != true) return;
+            var owner = Window.GetWindow(this);
+            bool? picked = owner != null ? ofd.ShowDialog(owner) : ofd.ShowDialog();
+            if (picked != true || _detached) return;
             string err;
             if (!_ext.ImportLegacyConfig(ofd.FileName, out err))
             {
-                MessageBox.Show("Import failed:\n" + err, "Clover Event Watcher", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (!_detached)
+                    MessageBox.Show("Import failed:\n" + err, "Clover Event Watcher", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            LoadConfigIntoControls();
+            if (!_detached) LoadConfigIntoControls();
         }
 
         private void AddLogLine(string line, bool alreadyTimestamped = false)

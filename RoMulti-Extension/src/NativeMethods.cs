@@ -23,6 +23,7 @@ namespace CloverEventWatcher
         public const int SM_YVIRTUALSCREEN = 77;
         public const int SM_CXVIRTUALSCREEN = 78;
         public const int SM_CYVIRTUALSCREEN = 79;
+        public const uint GA_ROOT = 2;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT
@@ -104,5 +105,34 @@ namespace CloverEventWatcher
 
         [DllImport("user32.dll")]
         public static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        public static double GetWindowDpiScale(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return 1.0;
+            try
+            {
+                uint dpi = GetDpiForWindow(hwnd);
+                if (dpi >= 96 && dpi <= 480)
+                    return dpi / 96.0;
+            }
+            catch { }
+            return 1.0;
+        }
     }
 }

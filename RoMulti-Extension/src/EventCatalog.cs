@@ -61,7 +61,7 @@ namespace CloverEventWatcher
             @"\b(?:[o0][f1t]{2}|oh)\b",
             RegexOptions.Compiled);
         private static readonly Regex StarPrefixRegex = new Regex(
-            @"^(?:(?:[ectfklt]{1,2}[vw][ec](?:nt|ni|nf|nl|n7|m|rn|nto|nt0)[o0l]?|event[o0l]?|even[i1f][o0l]?)\s*|(?:the|a)\s+)+",
+            @"^(?:(?:[ectfklt]{1,2}[vw][ec](?:nt|ni|nf|nl|n7|m|rn|nto|nt0)[o0l]?|event[o0l]?|even[i1f][o0l]?)\s*|(?:the|a|as)\s+)+",
             RegexOptions.Compiled);
         private static readonly Regex StarCountPairRegex = new Regex(
             @"\b([a-z0-9]{1,7})\s+st[a4][rl1][s5]?\b",
@@ -1066,13 +1066,15 @@ namespace CloverEventWatcher
                     string prev = stitchedMessages[prevIdx];
                     string prevNorm = NormalizeForMatch(prev);
                     bool prevIsNonEvent = NonEventPrefixRegex.IsMatch(prev);
-                    int maxCont = prevIsNonEvent ? 2 : 1; // Event broadcasts wrap at most 1 continuation line
+                    int maxCont = 2; // Allow up to 2 continuation lines so 3-line wrapped despawns on narrow windows stay intact
 
+                    bool prevEndsWithClauseSep = prev.TrimEnd().EndsWith(",") || prev.TrimEnd().EndsWith(";");
+                    bool prevComplete = EndsWithTerminalPunctuation(prev) ||
+                        (!prevEndsWithClauseSep && EndsWithCompleteBroadcastPhrase(prevNorm) && !IsDespawnOrEndMessage(lineNorm));
                     if ((AnyChatTagStartRegex.IsMatch(prev) || EventTagRegex.IsMatch(prev)) &&
                         stitchedContinuations[prevIdx] < maxCont &&
-                        prev.Length < 105 &&
-                        !EndsWithTerminalPunctuation(prev) &&
-                        !EndsWithCompleteBroadcastPhrase(prevNorm))
+                        prev.Length < 130 &&
+                        !prevComplete)
                     {
                         EventRule lineRule = string.IsNullOrEmpty(lineNorm) ? null : FindNamedRule(lineNorm, tagged: false);
                         bool canStitch = true;
@@ -1474,7 +1476,7 @@ namespace CloverEventWatcher
                 bool allFound = true;
                 foreach (string token in group)
                 {
-                    if (normalizedLine.IndexOf(token, StringComparison.OrdinalIgnoreCase) < 0)
+                    if (!ContainsRuleToken(normalizedLine, token))
                     {
                         allFound = false;
                         break;
@@ -1483,6 +1485,47 @@ namespace CloverEventWatcher
                 if (allFound) return true;
             }
             return false;
+        }
+
+        private static bool ContainsRuleToken(string normalizedLine, string token)
+        {
+            if (string.IsNullOrEmpty(normalizedLine) || string.IsNullOrEmpty(token)) return false;
+            if (token.Length > 3)
+                return normalizedLine.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0;
+
+            // Require word boundaries on short tokens (e.g. "off") so "offering"/"office" never false-match.
+            int idx = 0;
+            while ((idx = normalizedLine.IndexOf(token, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                bool leftOk = idx == 0 || !char.IsLetterOrDigit(normalizedLine[idx - 1]);
+                int end = idx + token.Length;
+                bool rightOk = end >= normalizedLine.Length || !char.IsLetterOrDigit(normalizedLine[end]);
+                if (leftOk && rightOk) return true;
+                idx++;
+            }
+            return false;
+        }
+
+        internal static bool IsReadableChatMessageLine(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string norm = NormalizeForMatch(raw);
+            if (norm.IndexOf("to chat click", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                norm.IndexOf("unlock chat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                norm.IndexOf("here global", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            return NonEventPrefixRegex.IsMatch(raw) ||
+                   EventTagRegex.IsMatch(raw) ||
+                   IsPlayerChatLine(raw) ||
+                   raw.IndexOf("[Tips", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("[System", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("[Event", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("[Leak", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("[Clover", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("[Raid", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         internal static string BroadcastBodyKey(string text)
@@ -1496,7 +1539,8 @@ namespace CloverEventWatcher
 
         internal static bool SameBroadcastText(string first, string second)
         {
-            if (first == second) return first.Length > 0;
+            if (string.IsNullOrEmpty(first) || string.IsNullOrEmpty(second)) return false;
+            if (first == second) return true;
             string[] a = first.Split(' ');
             string[] b = second.Split(' ');
             int shared = Math.Min(a.Length, b.Length);
@@ -1698,7 +1742,7 @@ namespace CloverEventWatcher
                 return true;
             if (DevilRiftFuzzyFeels.IsMatch(normalizedLine))
                 return true;
-            if (tagged && normalizedLine.Contains(" off"))
+            if (tagged && ContainsRuleToken(normalizedLine, "off"))
                 return true;
             if (tagged && DevilRiftOffWord.IsMatch(normalizedLine) && !normalizedLine.EndsWith(" oh"))
                 return true;

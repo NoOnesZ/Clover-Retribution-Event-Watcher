@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -18,6 +19,7 @@ namespace CloverEventWatcher
     {
         public bool Sent { get; set; }
         public bool SkippedAsDuplicate { get; set; }
+        public bool IsPermanentFailure { get; set; }
         public string Message { get; set; }
     }
 
@@ -69,6 +71,7 @@ namespace CloverEventWatcher
         private sealed class PidWatcherState
         {
             public bool BaselineInitialized;
+            public bool HasCompletedAutoPeek;
             public DateTime FirstSeenUtc;
             public string LastJobId;
             public Dictionary<string, KeyTrackState> Keys = new Dictionary<string, KeyTrackState>(StringComparer.OrdinalIgnoreCase);
@@ -132,7 +135,9 @@ namespace CloverEventWatcher
             bool waitForAutoPeekBaseline,
             out bool initializedBaseline,
             out int baselineEventCount,
-            DateTime? nowOverrideUtc = null)
+            DateTime? nowOverrideUtc = null,
+            bool autoPeekAttempted = false,
+            int autoPeekIntervalSeconds = 45)
         {
             initializedBaseline = false;
             baselineEventCount = 0;
@@ -163,11 +168,14 @@ namespace CloverEventWatcher
                         !string.Equals(pidState.LastJobId, jobId, StringComparison.OrdinalIgnoreCase))
                     {
                         // Server hopped / teleported to a brand-new Roblox server:
-                        // chat starts fresh, so clear previous server's event counts & timeline memory while keeping baseline armed!
+                        // Re-arm baseline safely (BaselineInitialized = false) because Roblox writes
+                        // "! Joining game 'J2'" 2-8s BEFORE Server A's old chat UI finishes unmounting.
                         pidState.Keys.Clear();
                         pidState.SeenEventLines.Clear();
                         pidState.LastScanLineSigs.Clear();
-                        pidState.BaselineInitialized = true;
+                        pidState.BaselineInitialized = false;
+                        pidState.HasCompletedAutoPeek = false;
+                        pidState.FirstSeenUtc = now;
                         pidState.LastJobId = jobId;
                     }
                     else if (string.IsNullOrEmpty(pidState.LastJobId))
@@ -175,6 +183,9 @@ namespace CloverEventWatcher
                         pidState.LastJobId = jobId;
                     }
                 }
+
+                if (autoPeekAttempted)
+                    pidState.HasCompletedAutoPeek = true;
 
                 // Group visible occurrences by canonical key (fuzzy-grouping unknown:* Catch-All variants)
                 var grouped = GroupOccurrencesByCanonicalKey(visibleOccurrences, pidState.Keys, now);
@@ -209,8 +220,18 @@ namespace CloverEventWatcher
                     }
 
                     // Chat is currently faded out / empty on startup.
-                    double graceSec = waitForAutoPeekBaseline ? 75.0 : 15.0;
-                    if ((now - pidState.FirstSeenUtc).TotalSeconds >= graceSec)
+                    // When Auto-Peek is enabled, wait until at least one Auto-Peek wake succeeds before arming
+                    // an empty baseline so long active Main sessions never fire pre-existing old chat on first peek.
+                    if (!waitForAutoPeekBaseline)
+                    {
+                        if ((now - pidState.FirstSeenUtc).TotalSeconds >= 15.0)
+                        {
+                            pidState.BaselineInitialized = true;
+                            initializedBaseline = true;
+                            baselineEventCount = 0;
+                        }
+                    }
+                    else if (pidState.HasCompletedAutoPeek && (now - pidState.FirstSeenUtc).TotalSeconds >= 15.0)
                     {
                         pidState.BaselineInitialized = true;
                         initializedBaseline = true;
@@ -332,25 +353,8 @@ namespace CloverEventWatcher
 
             foreach (string raw in rawTimeline)
             {
-                string norm = EventCatalog.NormalizeForMatch(raw);
-
-                // Explicitly IGNORE static Roblox chat chrome ("To chat click here", "Unlock chat", "Here Global Friends")
-                // because chrome stays visible AFTER messages fade out in Jungle!
-                if (norm.IndexOf("to chat click", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    norm.IndexOf("unlock chat", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    norm.IndexOf("here global", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    continue;
-                }
-
-                if (raw.IndexOf("[Tips", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    raw.IndexOf("[System", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    raw.IndexOf("[Event", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    raw.IndexOf("[Leak", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    raw.IndexOf("[Clover", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
+                if (EventCatalog.IsReadableChatMessageLine(raw))
                     return true;
-                }
             }
             return false;
         }
@@ -480,8 +484,8 @@ namespace CloverEventWatcher
             for (int below = timelineIndex + 1; below < timelineSigs.Count; below++)
             {
                 string belowSig = timelineSigs[below];
-                if (string.IsNullOrEmpty(belowSig) || belowSig.Length < 12) continue;
-                if (!IsGenericTipOrSystemSig(belowSig) && IsLineInMemory(belowSig, pidState.SeenEventLines, now))
+                if (string.IsNullOrEmpty(belowSig) || belowSig.Length < 12 || IsGenericTipOrSystemSig(belowSig)) continue;
+                if (IsLineInMemory(belowSig, pidState.SeenEventLines, now))
                     return true;
                 if (IsLineInSet(belowSig, pidState.LastScanLineSigs))
                     return true;
@@ -521,10 +525,9 @@ namespace CloverEventWatcher
             for (int i = 0; i < sigs.Count; i++)
             {
                 string sig = sigs[i];
-                if (string.IsNullOrEmpty(sig) || sig.Length < 12) continue;
+                if (string.IsNullOrEmpty(sig) || sig.Length < 12 || IsGenericTipOrSystemSig(sig)) continue;
                 pidState.LastScanLineSigs.Add(sig);
-                if (!IsGenericTipOrSystemSig(sig))
-                    pidState.SeenEventLines[sig] = now;
+                pidState.SeenEventLines[sig] = now;
             }
         }
 
@@ -710,7 +713,7 @@ namespace CloverEventWatcher
             if (string.IsNullOrWhiteSpace(raw)) return "@everyone";
             string s = raw.Trim();
             if (s.Equals("@everyone", StringComparison.OrdinalIgnoreCase) || s.Equals("@here", StringComparison.OrdinalIgnoreCase))
-                return s;
+                return s.ToLowerInvariant();
             if (s.StartsWith("<@") && s.EndsWith(">"))
                 return s;
             string digits = s.StartsWith("@") ? s.Substring(1) : s;
@@ -777,7 +780,8 @@ namespace CloverEventWatcher
             RobloxServerInfo server,
             byte[] chatScreenshotPng,
             bool skipTimeDedupe = false,
-            string privateServerCode = null)
+            string privateServerCode = null,
+            CancellationToken cancellationToken = default(CancellationToken))
         {
             var res = new DiscordSendResult();
 
@@ -796,7 +800,7 @@ namespace CloverEventWatcher
 
             var payload = BuildEventPayload(pingText, ev, inst, server,
                 chatScreenshotPng != null && chatScreenshotPng.Length > 0, privateServerCode);
-            var sendRes = await PostPayloadAsync(webhookUrl, payload, chatScreenshotPng).ConfigureAwait(false);
+            var sendRes = await PostPayloadAsync(webhookUrl, payload, chatScreenshotPng, cancellationToken).ConfigureAwait(false);
             if (sendRes.Sent && !skipTimeDedupe)
                 IsDuplicateAndRecord(inst.ProcessId, ev.DedupeKey, recordIfNew: true);
             return sendRes;
@@ -851,7 +855,8 @@ namespace CloverEventWatcher
             ExtensionInstanceSnapshot inst,
             string oldPlaceId,
             RobloxServerInfo newServer,
-            string privateServerCode = null)
+            string privateServerCode = null,
+            CancellationToken cancellationToken = default(CancellationToken))
         {
             var res = new DiscordSendResult();
             if (string.IsNullOrWhiteSpace(webhookUrl))
@@ -890,7 +895,7 @@ namespace CloverEventWatcher
             };
             SetPayloadMention(payload, isCloverLibrary ? NormalizePingText(pingText) : null);
 
-            var sendRes = await PostPayloadAsync(webhookUrl, payload, null).ConfigureAwait(false);
+            var sendRes = await PostPayloadAsync(webhookUrl, payload, null, cancellationToken).ConfigureAwait(false);
             if (sendRes.Sent)
             {
                 IsDuplicateAndRecord(inst.ProcessId, key, recordIfNew: true);
@@ -898,7 +903,7 @@ namespace CloverEventWatcher
             return sendRes;
         }
 
-        public async Task<DiscordSendResult> SendTestWebhookAsync(string webhookUrl, string pingText, string privateServerCode = null)
+        public async Task<DiscordSendResult> SendTestWebhookAsync(string webhookUrl, string pingText, string privateServerCode = null, CancellationToken cancellationToken = default(CancellationToken))
         {
             if (string.IsNullOrWhiteSpace(webhookUrl))
             {
@@ -924,7 +929,7 @@ namespace CloverEventWatcher
             };
             SetPayloadMention(payload, NormalizePingText(pingText));
 
-            return await PostPayloadAsync(webhookUrl, payload, null).ConfigureAwait(false);
+            return await PostPayloadAsync(webhookUrl, payload, null, cancellationToken).ConfigureAwait(false);
         }
 
         private static bool ShouldRetryHttpStatus(int statusCode)
@@ -932,7 +937,7 @@ namespace CloverEventWatcher
             return statusCode == 429 || (statusCode >= 500 && statusCode <= 599);
         }
 
-        private static int ComputeRetryDelayMs(int attempt, TimeSpan? retryAfter)
+        internal static int ComputeRetryDelayMs(int attempt, TimeSpan? retryAfter)
         {
             if (retryAfter.HasValue)
             {
@@ -940,7 +945,7 @@ namespace CloverEventWatcher
                 if (!double.IsNaN(rawMs) && !double.IsInfinity(rawMs))
                 {
                     if (rawMs < 500.0) return 500;
-                    if (rawMs > 5000.0) return 5000;
+                    if (rawMs > 15000.0) return 15000;
                     return (int)Math.Round(rawMs);
                 }
             }
@@ -976,7 +981,7 @@ namespace CloverEventWatcher
             return null;
         }
 
-        private static async Task<DiscordSendResult> PostPayloadAsync(string webhookUrl, Dictionary<string, object> payload, byte[] pngAttachment)
+        private static async Task<DiscordSendResult> PostPayloadAsync(string webhookUrl, Dictionary<string, object> payload, byte[] pngAttachment, CancellationToken cancellationToken)
         {
             var res = new DiscordSendResult();
             string json;
@@ -988,6 +993,7 @@ namespace CloverEventWatcher
             catch (Exception ex)
             {
                 res.Sent = false;
+                res.IsPermanentFailure = true;
                 res.Message = "Webhook payload serialization error: " + ex.Message;
                 return res;
             }
@@ -995,6 +1001,13 @@ namespace CloverEventWatcher
             string targetUrl = webhookUrl.Trim();
             for (int attempt = 1; attempt <= MaxWebhookAttempts; attempt++)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    res.Sent = false;
+                    res.Message = "Webhook request cancelled.";
+                    return res;
+                }
+
                 int retryDelayMs = -1;
                 try
                 {
@@ -1010,14 +1023,14 @@ namespace CloverEventWatcher
                             fileContent.Headers.ContentType = new MediaTypeHeaderValue("image/png");
                             form.Add(fileContent, "files[0]", "chat.png");
 
-                            response = await Http.PostAsync(targetUrl, form).ConfigureAwait(false);
+                            response = await Http.PostAsync(targetUrl, form, cancellationToken).ConfigureAwait(false);
                         }
                     }
                     else
                     {
                         using (var body = new StringContent(json, Encoding.UTF8, "application/json"))
                         {
-                            response = await Http.PostAsync(targetUrl, body).ConfigureAwait(false);
+                            response = await Http.PostAsync(targetUrl, body, cancellationToken).ConfigureAwait(false);
                         }
                     }
 
@@ -1041,6 +1054,7 @@ namespace CloverEventWatcher
                         else
                         {
                             res.Sent = false;
+                            res.IsPermanentFailure = statusCode >= 400 && statusCode < 500 && statusCode != 429;
                             res.Message = string.Format("Discord HTTP {0}: {1}", statusCode, Truncate(respBody, 160));
                             return res;
                         }
@@ -1048,7 +1062,7 @@ namespace CloverEventWatcher
                 }
                 catch (HttpRequestException ex)
                 {
-                    if (attempt < MaxWebhookAttempts)
+                    if (attempt < MaxWebhookAttempts && !cancellationToken.IsCancellationRequested)
                     {
                         retryDelayMs = ComputeRetryDelayMs(attempt, null);
                     }
@@ -1061,6 +1075,12 @@ namespace CloverEventWatcher
                 }
                 catch (TaskCanceledException ex)
                 {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        res.Sent = false;
+                        res.Message = "Webhook request cancelled.";
+                        return res;
+                    }
                     if (attempt < MaxWebhookAttempts)
                     {
                         retryDelayMs = ComputeRetryDelayMs(attempt, null);
@@ -1081,7 +1101,13 @@ namespace CloverEventWatcher
 
                 if (retryDelayMs >= 0)
                 {
-                    await Task.Delay(retryDelayMs).ConfigureAwait(false);
+                    try { await Task.Delay(retryDelayMs, cancellationToken).ConfigureAwait(false); }
+                    catch (OperationCanceledException)
+                    {
+                        res.Sent = false;
+                        res.Message = "Webhook request cancelled.";
+                        return res;
+                    }
                 }
             }
 
