@@ -1,15 +1,18 @@
 # Clover Event Detector for Android
 
-The standalone Android detector uses the screen-sharing permission to scan landscape Clover Retribution chat about every three seconds. Recognition runs on the device using a multi-pass low-resolution-friendly OCR pipeline (with conditional Purple and Priority Accent color isolation and full-screen Y cross-band deduplication). The optional Discord webhook sends the event title and configured private server code with automatic bounded retry on transient network/429/5xx failures (raw OCR broadcast text is only attached for unregistered `Other [Event] Broadcast` alerts). Stop capture in the app, via its notification, or via Android's screen-sharing controls.
+The standalone Android detector uses the screen-sharing permission to scan landscape Clover Retribution chat about every three seconds, paired with an optional zero-root **Accessibility Service** (`CloverAutoService`) that replaces external Auto Clicker apps strictly while Roblox is in the foreground (landscape):
+
+- **Hover-First Auto-Scroll & 2-Stage Chat Wake:** Taps inside the upper chat area first to un-fade Roblox's auto-hiding chat, pauses ~280ms, then swipes down to the latest event (`6s / 10s / 15s / 20s / 30s`) and triggers an immediate OCR scan while chat is brightly visible. Only taps the top-left Chat icon if hover+scroll still finds chat closed (preventing accidental chat close).
+- **Smart Failed-to-Teleport Dismiss (OCR):** Scans the center dialog for Roblox *"Teleport Failed / Error Code: 773 / Maturity / Restricted"* popups and taps the exact OCR-detected **Ok** button (with calibrated pin fallback, never tapping *Leave*).
+- **Movement-Combo Anti-AFK (Clover Retribution Mobile):** Executes balanced, non-drifting multi-step movement combos (virtual thumbstick walk out + jump + symmetric walk back + reversible camera pan, cycling 4 patterns across 3 selectable modes every `3m / 5m / 8m / 12m / 15m`) and immediately yields if the user touches the screen.
+- **Optional Floating Calibration Overlay:** Drag 5 pins (`CHAT`, `SCR↑`, `OK`, `MOVE`, `JUMP`) right on top of landscape Roblox to match any phone or cloud-phone resolution.
 
 1. Install the APK on Android 8.0 or newer.
-2. Open **Clover Event Detector**, optionally add and test your Discord webhook, then tap **Mulai pemantauan**.
-3. Approve Android's capture prompt. If Android offers app-only sharing, select Roblox. Open Clover in landscape and leave the chat visible.
-4. If automatic region selection includes too much of the HUD, select Jungle (upper left) or First Kingdom (lower left) before starting the next session.
+2. Open **Clover Event Detector**, optionally add and test your Discord webhook.
+3. Under **Automation & Anti-AFK**, tap **Enable Touch Service (Accessibility)** (on Android 13+, first enable *Allow restricted settings* in App Info `⋮` menu if locked) and optionally tap **Adjust Screen Pins (Overlay)** to calibrate pin positions over landscape Roblox.
+4. Tap **Start monitoring** and approve Android's screen-capture prompt. Open Clover in landscape.
 
-To rotate your server code, open **Server privat**, enter the new code and tap **Simpan kode**. The next alert uses the saved code even if capture is already running. Save an empty field to leave the code out of future alerts.
-
-On older Android versions the OS can share the entire screen. Stop capture before switching to other apps with sensitive content. This detector has no gameplay or instance controls.
+To rotate your server code, open **Private server**, enter the new code and tap **Save code**. The next alert uses the saved code even if capture is already running. Save an empty field to leave the code out of future alerts.
 
 ## Build and verification
 

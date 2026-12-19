@@ -11,12 +11,15 @@ import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -26,6 +29,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.net.URI;
 
@@ -37,20 +41,46 @@ public final class MainActivity extends Activity {
     private static final int TEXT = 0xfff1f3f7;
     private static final int SECONDARY = 0xffbcc4d2;
     private static final int BLUE = 0xff3974e7;
-    private static final String[] REGIONS = {"Otomatis (atas + bawah)", "Atas kiri • Jungle", "Bawah kiri • First Kingdom"};
+    private static final int GREEN = 0xff4ade80;
+    private static final int AMBER = 0xfffbbf24;
+    private static final String[] REGIONS = {"Auto (top + bottom)", "Top-left • Jungle", "Bottom-left • First Kingdom"};
+    private static final String[] SCROLL_LABELS = {
+        "Scroll every 6 seconds", "Scroll every 10 seconds", "Scroll every 15 seconds", "Scroll every 20 seconds", "Scroll every 30 seconds"
+    };
+    private static final String[] AFK_MODE_LABELS = {
+        "Pattern: Walk + Jump + Camera (Recommended)",
+        "Pattern: Walk + Jump only (fixed camera)",
+        "Pattern: Jump + Camera only (no walking)"
+    };
+    private static final String[] AFK_LABELS = {
+        "Anti-AFK every 3 minutes", "Anti-AFK every 5 minutes", "Anti-AFK every 8 minutes", "Anti-AFK every 12 minutes", "Anti-AFK every 15 minutes"
+    };
 
     private SharedPreferences settings;
     private TextView status;
     private TextView lastEvent;
     private TextView deliveryStatus;
+    private TextView autoServiceStatus;
+    private TextView autoActivityStatus;
+    private TextView pinStatusText;
     private TextView webhookResult;
     private TextView privateServerResult;
     private EditText webhook;
     private EditText privateServer;
     private EditText discordUser;
     private Spinner region;
+    private Spinner scrollIntervalSpinner;
+    private Spinner afkModeSpinner;
+    private Spinner afkIntervalSpinner;
     private CheckBox common;
+    private CheckBox autoOpenChatCheck;
+    private CheckBox autoHoverBeforeScrollCheck;
+    private CheckBox autoScrollCheck;
+    private CheckBox autoDismissTeleportCheck;
+    private CheckBox antiAfkCheck;
     private Button startStop;
+    private Button enableAutoBtn;
+    private Button calibratePinsBtn;
     private Button testDiscord;
     private boolean preparing;
     private boolean testing;
@@ -73,7 +103,8 @@ public final class MainActivity extends Activity {
         scroll.setBackgroundColor(BACKGROUND);
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             } else {
                 view.setPadding(0, 0, 0, 0);
@@ -97,29 +128,109 @@ public final class MainActivity extends Activity {
 
         LinearLayout capture = card();
         add(page, capture, 20);
-        add(capture, section("Pemantauan"), 0);
-        status = text("Siap memindai.", 16, TEXT);
+        add(capture, section("Monitoring"), 0);
+        status = text("Ready to scan.", 16, TEXT);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(capture, status, 8);
         lastEvent = text("", 15, SECONDARY);
         add(capture, lastEvent, 6);
         deliveryStatus = text("", 14, SECONDARY);
         add(capture, deliveryStatus, 6);
-        add(capture, text("Izinkan capture layar, lalu buka Clover dalam posisi landscape. Pilih Roblox saja kalau pilihan itu muncul.", 14, SECONDARY), 10);
-        startStop = button("Mulai pemantauan", BLUE, true);
+        add(capture, text("Grant screen capture permission, then open Clover in landscape. Choose Roblox only if Android asks for a single app.", 14, SECONDARY), 10);
+        startStop = button("Start monitoring", BLUE, true);
         startStop.setOnClickListener(view -> toggleCapture());
         add(capture, startStop, 16);
 
+        LinearLayout autoCard = card();
+        add(page, autoCard, 12);
+        add(autoCard, section("Automation & Anti-AFK"), 0);
+        autoServiceStatus = text("Touch Service: Not enabled", 15, AMBER);
+        autoServiceStatus.setTypeface(null, Typeface.BOLD);
+        add(autoCard, autoServiceStatus, 6);
+        autoActivityStatus = text("", 13, SECONDARY);
+        autoActivityStatus.setVisibility(View.GONE);
+        add(autoCard, autoActivityStatus, 4);
+        add(autoCard, text("Built-in Auto Clicker replacement: hovers & scrolls chat to reveal events, dismisses Error 773 popups (OCR), and runs movement-combo Anti-AFK strictly while Roblox is active.", 13, SECONDARY), 6);
+        enableAutoBtn = button("Enable Touch Service (Accessibility)", 0xff303846, false);
+        enableAutoBtn.setOnClickListener(view -> openAccessibilitySettings());
+        add(autoCard, enableAutoBtn, 8);
+        add(autoCard, text("Android 13+: if Accessibility is restricted, open App Info > ⋮ > Allow restricted settings first.", 12, SECONDARY), 4);
+
+        autoOpenChatCheck = buildCheckBox("Auto-open chat icon if closed (after trying hover)",
+            settings.getBoolean(DetectorSettings.AUTO_OPEN_CHAT, true));
+        autoOpenChatCheck.setOnCheckedChangeListener((btn, checked) -> {
+            settings.edit().putBoolean(DetectorSettings.AUTO_OPEN_CHAT, checked).apply();
+            refreshStatus();
+        });
+        add(autoCard, autoOpenChatCheck, 6);
+
+        autoScrollCheck = buildCheckBox("Auto-scroll chat to latest event",
+            settings.getBoolean(DetectorSettings.AUTO_SCROLL_CHAT, true));
+        autoScrollCheck.setOnCheckedChangeListener((btn, checked) -> {
+            settings.edit().putBoolean(DetectorSettings.AUTO_SCROLL_CHAT, checked).apply();
+            refreshStatus();
+        });
+        add(autoCard, autoScrollCheck, 0);
+
+        autoHoverBeforeScrollCheck = buildCheckBox("Tap/hover chat box first before scrolling",
+            settings.getBoolean(DetectorSettings.AUTO_HOVER_BEFORE_SCROLL, true));
+        autoHoverBeforeScrollCheck.setOnCheckedChangeListener((btn, checked) ->
+            settings.edit().putBoolean(DetectorSettings.AUTO_HOVER_BEFORE_SCROLL, checked).apply());
+        add(autoCard, autoHoverBeforeScrollCheck, 0);
+
+        scrollIntervalSpinner = buildIntervalSpinner(SCROLL_LABELS, "Chat hover and scroll interval",
+            indexOfInt(AutomationCore.SCROLL_INTERVAL_OPTIONS_SEC,
+                AutomationCore.normalizeScrollIntervalSec(
+                    settings.getInt(DetectorSettings.SCROLL_INTERVAL_SEC, AutomationCore.DEFAULT_SCROLL_INTERVAL_SEC))),
+            pos -> settings.edit().putInt(DetectorSettings.SCROLL_INTERVAL_SEC,
+                AutomationCore.SCROLL_INTERVAL_OPTIONS_SEC[pos]).apply());
+        add(autoCard, scrollIntervalSpinner, 2);
+
+        autoDismissTeleportCheck = buildCheckBox("Auto-dismiss Failed to Teleport popup (OCR)",
+            settings.getBoolean(DetectorSettings.AUTO_DISMISS_TELEPORT, true));
+        autoDismissTeleportCheck.setOnCheckedChangeListener((btn, checked) ->
+            settings.edit().putBoolean(DetectorSettings.AUTO_DISMISS_TELEPORT, checked).apply());
+        add(autoCard, autoDismissTeleportCheck, 2);
+
+        antiAfkCheck = buildCheckBox("Movement-combo Anti-AFK (Clover mobile)",
+            settings.getBoolean(DetectorSettings.ANTI_AFK_ENABLED, true));
+        antiAfkCheck.setOnCheckedChangeListener((btn, checked) -> {
+            settings.edit().putBoolean(DetectorSettings.ANTI_AFK_ENABLED, checked).apply();
+            refreshStatus();
+        });
+        add(autoCard, antiAfkCheck, 0);
+
+        afkModeSpinner = buildIntervalSpinner(AFK_MODE_LABELS, "Anti-AFK movement pattern",
+            AutomationCore.normalizeAntiAfkMode(
+                settings.getInt(DetectorSettings.ANTI_AFK_MODE, AutomationCore.AFK_MODE_FULL_COMBO)),
+            pos -> settings.edit().putInt(DetectorSettings.ANTI_AFK_MODE,
+                AutomationCore.normalizeAntiAfkMode(pos)).apply());
+        add(autoCard, afkModeSpinner, 2);
+
+        afkIntervalSpinner = buildIntervalSpinner(AFK_LABELS, "Anti-AFK interval",
+            indexOfInt(AutomationCore.ANTI_AFK_INTERVAL_OPTIONS_MIN,
+                AutomationCore.normalizeAntiAfkIntervalMin(
+                    settings.getInt(DetectorSettings.ANTI_AFK_INTERVAL_MIN, AutomationCore.DEFAULT_ANTI_AFK_INTERVAL_MIN))),
+            pos -> settings.edit().putInt(DetectorSettings.ANTI_AFK_INTERVAL_MIN,
+                AutomationCore.ANTI_AFK_INTERVAL_OPTIONS_MIN[pos]).apply());
+        add(autoCard, afkIntervalSpinner, 2);
+
+        pinStatusText = text("", 13, SECONDARY);
+        add(autoCard, pinStatusText, 6);
+        calibratePinsBtn = button("Adjust Screen Pins (Overlay)", 0xff303846, false);
+        calibratePinsBtn.setOnClickListener(view -> togglePinCalibrationOverlay());
+        add(autoCard, calibratePinsBtn, 6);
+
         LinearLayout server = card();
         add(page, server, 12);
-        add(server, section("Server privat"), 0);
-        add(server, text("Kode opsional yang ditampilkan di alert Discord.", 14, SECONDARY), 6);
-        privateServer = formField("Kode Private Server");
+        add(server, section("Private server"), 0);
+        add(server, text("Optional code included in Discord alerts.", 14, SECONDARY), 6);
+        privateServer = formField("Private Server Code");
         privateServer.setId(R.id.private_server_code);
         privateServer.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         privateServer.setText(settings.getString(DetectorSettings.PRIVATE_SERVER, ""));
         add(server, privateServer, 4);
-        Button saveServer = button("Simpan kode", 0xff303846, false);
+        Button saveServer = button("Save code", 0xff303846, false);
         saveServer.setId(R.id.private_server_save);
         saveServer.setOnClickListener(view -> savePrivateServerCode());
         add(server, saveServer, 8);
@@ -131,14 +242,24 @@ public final class MainActivity extends Activity {
 
         LinearLayout scan = card();
         add(page, scan, 12);
-        add(scan, section("Area chat"), 0);
+        add(scan, section("Chat area"), 0);
         region = new Spinner(this, Spinner.MODE_DROPDOWN);
         region.setMinimumHeight(dp(48));
-        region.setContentDescription("Area chat yang dipantau");
+        region.setContentDescription("Monitored chat area");
         ArrayAdapter<String> regions = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, REGIONS);
         regions.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         region.setAdapter(regions);
         region.setSelection(Math.max(0, Math.min(2, settings.getInt(DetectorSettings.REGION, 0))));
+        region.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                settings.edit().putInt(DetectorSettings.REGION, position).apply();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
         add(scan, region, 4);
         common = new CheckBox(this);
         common.setText(R.string.include_common_events);
@@ -151,20 +272,20 @@ public final class MainActivity extends Activity {
         LinearLayout discord = card();
         add(page, discord, 12);
         add(discord, section("Discord"), 0);
-        add(discord, text("Webhook opsional. Kosongkan untuk melihat hasil di aplikasi saja.", 14, SECONDARY), 6);
-        webhook = formField("URL webhook Discord");
+        add(discord, text("Optional webhook. Leave blank to view detections in the app only.", 14, SECONDARY), 6);
+        webhook = formField("Discord Webhook URL");
         webhook.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         webhook.setText(settings.getString(DetectorSettings.WEBHOOK, ""));
         add(discord, webhook, 6);
-        discordUser = formField("ID Pengguna Discord (opsional)");
+        discordUser = formField("Discord User ID (optional)");
         discordUser.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         discordUser.setText(settings.getString(DetectorSettings.DISCORD_USER_ID, ""));
         add(discord, discordUser, 8);
-        add(discord, text("Salin ID pengguna dari Discord. Ping dikirim untuk event prioritas.", 14, SECONDARY), 4);
-        Button savePing = button("Simpan ping", 0xff303846, false);
+        add(discord, text("Paste your Discord User ID. Pings are sent for priority events.", 14, SECONDARY), 4);
+        Button savePing = button("Save ping", 0xff303846, false);
         savePing.setOnClickListener(view -> saveDiscordPing());
         add(discord, savePing, 8);
-        testDiscord = button("Uji Discord", 0xff303846, false);
+        testDiscord = button("Test Discord", 0xff303846, false);
         testDiscord.setOnClickListener(view -> testWebhook());
         add(discord, testDiscord, 8);
         webhookResult = text("", 14, SECONDARY);
@@ -180,11 +301,21 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         settings.registerOnSharedPreferenceChangeListener(onChange);
+        PinOverlayManager.setVisibilityListener(() -> {
+            if (!isDestroyed()) refreshStatus();
+        });
+        refreshStatus();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
         refreshStatus();
     }
 
     @Override
     protected void onStop() {
+        PinOverlayManager.setVisibilityListener(null);
         settings.unregisterOnSharedPreferenceChangeListener(onChange);
         super.onStop();
     }
@@ -197,7 +328,7 @@ public final class MainActivity extends Activity {
         try {
             DiscordWebhook.parse(webhook.getText().toString());
         } catch (IllegalArgumentException e) {
-            webhook.setError("Masukkan URL webhook HTTPS Discord yang valid.");
+            webhook.setError("Enter a valid HTTPS Discord webhook URL.");
             webhook.requestFocus();
             return;
         }
@@ -225,7 +356,7 @@ public final class MainActivity extends Activity {
         try {
             return DiscordWebhook.normalizePrivateServerCode(privateServer.getText().toString());
         } catch (IllegalArgumentException error) {
-            privateServer.setError("Gunakan kode dengan huruf, angka, tanda hubung, atau garis bawah.");
+            privateServer.setError("Use letters, numbers, hyphens, or underscores only.");
             privateServer.requestFocus();
             return null;
         }
@@ -236,7 +367,7 @@ public final class MainActivity extends Activity {
         if (code == null) return;
         settings.edit().putString(DetectorSettings.PRIVATE_SERVER, code).apply();
         privateServer.setText(code);
-        privateServerResult.setText(code.isEmpty() ? "Kode dihapus dari alert berikutnya." : "Kode tersimpan untuk alert berikutnya.");
+        privateServerResult.setText(code.isEmpty() ? "Code removed from future alerts." : "Code saved for future alerts.");
         privateServerResult.setVisibility(View.VISIBLE);
         getSystemService(android.view.inputmethod.InputMethodManager.class)
             .hideSoftInputFromWindow(privateServer.getWindowToken(), 0);
@@ -246,7 +377,7 @@ public final class MainActivity extends Activity {
         try {
             return DiscordWebhook.normalizeDiscordUserId(discordUser.getText().toString());
         } catch (IllegalArgumentException error) {
-            discordUser.setError("Tempel ID numerik Discord atau mention seperti <@123…>.");
+            discordUser.setError("Paste a numeric Discord User ID or mention like <@123…>.");
             discordUser.requestFocus();
             return null;
         }
@@ -257,7 +388,7 @@ public final class MainActivity extends Activity {
         if (id == null) return;
         settings.edit().putString(DetectorSettings.DISCORD_USER_ID, id).apply();
         discordUser.setText(id);
-        showWebhookResult(id.isEmpty() ? "Ping akun Discord dinonaktifkan." : "Ping event prioritas tersimpan.");
+        showWebhookResult(id.isEmpty() ? "Discord user ping disabled." : "Priority event ping saved.");
         getSystemService(android.view.inputmethod.InputMethodManager.class)
             .hideSoftInputFromWindow(discordUser.getWindowToken(), 0);
     }
@@ -271,7 +402,7 @@ public final class MainActivity extends Activity {
     private void askForCapture() {
         MediaProjectionManager manager = getSystemService(MediaProjectionManager.class);
         if (manager == null) {
-            settings.edit().putString(DetectorSettings.STATUS, "Perangkat tidak mendukung capture layar.").apply();
+            settings.edit().putString(DetectorSettings.STATUS, "This device does not support screen capture.").apply();
             return;
         }
         startActivityForResult(manager.createScreenCaptureIntent(), CAPTURE_REQUEST);
@@ -282,7 +413,7 @@ public final class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, permission);
         if (requestCode != CAPTURE_REQUEST) return;
         if (resultCode != RESULT_OK || permission == null) {
-            settings.edit().putString(DetectorSettings.STATUS, "Izin capture belum diberikan.").apply();
+            settings.edit().putString(DetectorSettings.STATUS, "Screen capture permission was not granted.").apply();
             return;
         }
         Intent service = new Intent(this, WatchService.class)
@@ -294,7 +425,7 @@ public final class MainActivity extends Activity {
             startForegroundService(service);
         } catch (RuntimeException error) {
             preparing = false;
-            settings.edit().putString(DetectorSettings.STATUS, "Capture gagal dimulai. Coba berikan izin lagi.").apply();
+            settings.edit().putString(DetectorSettings.STATUS, "Failed to start capture. Please grant permission again.").apply();
         }
     }
 
@@ -304,7 +435,7 @@ public final class MainActivity extends Activity {
             url = DiscordWebhook.parse(webhook.getText().toString());
             if (url == null) throw new IllegalArgumentException();
         } catch (IllegalArgumentException error) {
-            webhook.setError("Masukkan URL webhook HTTPS Discord yang valid.");
+            webhook.setError("Enter a valid HTTPS Discord webhook URL.");
             webhook.requestFocus();
             return;
         }
@@ -318,12 +449,12 @@ public final class MainActivity extends Activity {
             .apply();
         testing = true;
         refreshStatus();
-        showWebhookResult("Mengirim pesan uji…");
+        showWebhookResult("Sending test message…");
         new Thread(() -> {
             String result;
             try {
                 DiscordWebhook.sendTest(url, privateServerCode, userId);
-                result = "Pesan uji berhasil dikirim.";
+                result = "Test message sent successfully.";
             } catch (Exception error) {
                 result = DiscordWebhook.explainFailure(error);
             }
@@ -357,20 +488,138 @@ public final class MainActivity extends Activity {
 
     private void refreshStatus() {
         boolean running = WatchService.isRunning();
-        String saved = settings.getString(DetectorSettings.STATUS, "Siap memindai.");
-        if (!running && saved.startsWith("Aktif")) saved = "Pemantauan berhenti. Tekan Mulai untuk melanjutkan.";
-        status.setText(preparing ? "Memulai capture…" : saved);
+        String saved = settings.getString(DetectorSettings.STATUS, "Ready to scan.");
+        if (!running && (saved.startsWith("Active") || saved.startsWith("Aktif"))) {
+            saved = "Monitoring stopped. Tap Start to resume.";
+        }
+        status.setText(preparing ? "Starting capture…" : saved);
         String latest = settings.getString(DetectorSettings.LAST_EVENT, "");
-        lastEvent.setText(latest.isEmpty() ? "Belum ada event baru." : "Terakhir · " + latest);
+        lastEvent.setText(latest.isEmpty() ? "No new events yet." : "Latest · " + latest);
         String delivery = settings.getString(DetectorSettings.DELIVERY, "");
         deliveryStatus.setVisibility(delivery.isEmpty() ? View.GONE : View.VISIBLE);
         deliveryStatus.setText(delivery);
-        startStop.setText(running ? "Hentikan pemantauan" : "Mulai pemantauan");
+        startStop.setText(running ? "Stop monitoring" : "Start monitoring");
         startStop.setEnabled(!preparing);
         webhook.setEnabled(!running && !preparing && !testing);
         testDiscord.setEnabled(!preparing && !testing);
         region.setEnabled(!running && !preparing);
         common.setEnabled(!running && !preparing);
+
+        boolean autoConnected = CloverAutoService.isServiceConnected();
+        if (autoServiceStatus != null) {
+            autoServiceStatus.setText(autoConnected
+                ? "Touch Service: Active (Roblox landscape only)"
+                : "Touch Service: Not enabled");
+            autoServiceStatus.setTextColor(autoConnected ? GREEN : AMBER);
+        }
+        if (enableAutoBtn != null) {
+            enableAutoBtn.setText(autoConnected
+                ? "Open Accessibility Settings"
+                : "Enable Touch Service (Accessibility)");
+        }
+        if (autoActivityStatus != null) {
+            String autoMsg = settings.getString(DetectorSettings.AUTO_STATUS, "");
+            autoActivityStatus.setVisibility(autoMsg.isEmpty() ? View.GONE : View.VISIBLE);
+            autoActivityStatus.setText(autoMsg);
+        }
+        if (scrollIntervalSpinner != null && autoScrollCheck != null) {
+            scrollIntervalSpinner.setEnabled(autoScrollCheck.isChecked());
+        }
+        if (autoHoverBeforeScrollCheck != null && autoScrollCheck != null && autoOpenChatCheck != null) {
+            autoHoverBeforeScrollCheck.setEnabled(autoScrollCheck.isChecked() || autoOpenChatCheck.isChecked());
+        }
+        if (afkModeSpinner != null && antiAfkCheck != null) {
+            afkModeSpinner.setEnabled(antiAfkCheck.isChecked());
+        }
+        if (afkIntervalSpinner != null && antiAfkCheck != null) {
+            afkIntervalSpinner.setEnabled(antiAfkCheck.isChecked());
+        }
+        if (pinStatusText != null) {
+            boolean customPins = settings.getBoolean(DetectorSettings.HAS_CUSTOM_PINS, false);
+            pinStatusText.setText(customPins
+                ? "Touch pins: Custom calibrated (CHAT, SCR↑, OK, MOVE, JUMP)."
+                : "Touch pins: Auto defaults (use Overlay if positions are off on your screen).");
+        }
+        if (calibratePinsBtn != null) {
+            calibratePinsBtn.setText(PinOverlayManager.isShowing()
+                ? "Close Calibration Overlay"
+                : "Adjust Screen Pins (Overlay)");
+        }
+    }
+
+    private CheckBox buildCheckBox(String label, boolean checked) {
+        CheckBox box = new CheckBox(this);
+        box.setText(label);
+        box.setTextColor(TEXT);
+        box.setTextSize(14);
+        box.setMinHeight(dp(44));
+        box.setChecked(checked);
+        return box;
+    }
+
+    private Spinner buildIntervalSpinner(String[] labels, String desc, int initialPos, IntConsumer onSelect) {
+        Spinner sp = new Spinner(this, Spinner.MODE_DROPDOWN);
+        sp.setMinimumHeight(dp(44));
+        sp.setContentDescription(desc);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sp.setAdapter(adapter);
+        sp.setSelection(Math.max(0, Math.min(labels.length - 1, initialPos)));
+        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                onSelect.accept(position);
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        return sp;
+    }
+
+    private interface IntConsumer {
+        void accept(int value);
+    }
+
+    private static int indexOfInt(int[] arr, int target) {
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i] == target) return i;
+        }
+        return 0;
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            Toast.makeText(this, "Find 'Clover Event Detector (Auto Touch)' and enable it.", Toast.LENGTH_LONG).show();
+        } catch (RuntimeException error) {
+            Toast.makeText(this, "Open Settings > Accessibility manually.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void togglePinCalibrationOverlay() {
+        if (PinOverlayManager.isShowing()) {
+            PinOverlayManager.hide();
+            refreshStatus();
+            return;
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+                Toast.makeText(this, "Allow 'Display over other apps', then come back and tap again.", Toast.LENGTH_LONG).show();
+            } catch (RuntimeException error) {
+                Toast.makeText(this, "Enable Overlay permission in App Info.", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        settings.edit().putInt(DetectorSettings.REGION, region.getSelectedItemPosition()).apply();
+        if (!PinOverlayManager.show(this)) {
+            Toast.makeText(this, "Failed to show Calibration Overlay. Check 'Display over other apps' permission.", Toast.LENGTH_LONG).show();
+        }
+        refreshStatus();
     }
 
     private LinearLayout column() {
@@ -438,9 +687,9 @@ public final class MainActivity extends Activity {
             String name = Build.VERSION.SDK_INT >= 33
                 ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0)).versionName
                 : pm.getPackageInfo(getPackageName(), 0).versionName;
-            return (name != null && !name.trim().isEmpty()) ? name.trim() : "1.5.0";
+            return (name != null && !name.trim().isEmpty()) ? name.trim() : "1.6.1";
         } catch (Exception ignored) {
-            return "1.5.0";
+            return "1.6.1";
         }
     }
 }

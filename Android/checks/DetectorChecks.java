@@ -45,7 +45,220 @@ public final class DetectorChecks {
         }
 
         verifyOcrTextCore();
+        verifyAutomationAndTeleportPopup();
         System.out.println("Android detector checks passed.");
+    }
+
+    private static void verifyAutomationAndTeleportPopup() {
+        // 1. Strict Roblox package allowlist
+        if (!AutomationCore.isRobloxPackage("com.roblox.client")
+                || !AutomationCore.isRobloxPackage("com.roblox.client.vng")
+                || !AutomationCore.isRobloxPackage("com.clone.roblox.two")) {
+            throw new AssertionError("Roblox package allowlist rejected a valid Roblox client.");
+        }
+        if (AutomationCore.isRobloxPackage("id.romulti.clover")
+                || AutomationCore.isRobloxPackage("com.android.settings")
+                || AutomationCore.isRobloxPackage("com.android.systemui")
+                || AutomationCore.isRobloxPackage("com.whatsapp")
+                || AutomationCore.isRobloxPackage(null)
+                || AutomationCore.isRobloxPackage("")) {
+            throw new AssertionError("Roblox package allowlist accepted a non-Roblox package.");
+        }
+
+        // 2. Chat scroll direction + hover-before-scroll sequence
+        AutomationCore.NormSwipe jungle = AutomationCore.buildChatScrollSwipe(1, null, true, false, 0f, 0f);
+        if (!(jungle.startY > jungle.endY && jungle.startY <= 0.50f && jungle.endY >= 0.08f)) {
+            throw new AssertionError("Jungle top-left scroll swipe geometry invalid.");
+        }
+        AutomationCore.NormSwipe kingdom = AutomationCore.buildChatScrollSwipe(2, null, true, false, 0f, 0f);
+        if (!(kingdom.startY > kingdom.endY && kingdom.startY >= 0.70f)) {
+            throw new AssertionError("First Kingdom bottom-left scroll swipe geometry invalid.");
+        }
+        AutomationCore.NormSwipe autoBot = AutomationCore.buildChatScrollSwipe(0, Boolean.FALSE, true, false, 0f, 0f);
+        if (Math.abs(autoBot.startX - AutomationCore.DEFAULT_SCROLL_BOT_X) > 0.001f || autoBot.startY < 0.70f) {
+            throw new AssertionError("Auto scroll should target last readable bottom band.");
+        }
+        AutomationCore.NormSwipe custom = AutomationCore.buildChatScrollSwipe(0, Boolean.TRUE, true, true, 0.22f, 0.44f);
+        if (Math.abs(custom.startX - 0.22f) > 0.001f || !(custom.startY > custom.endY)) {
+            throw new AssertionError("Custom scroll pin override failed.");
+        }
+
+        List<AutomationCore.GestureStep> hoverScroll = AutomationCore.buildChatScrollSequence(jungle, true);
+        if (hoverScroll.size() != 2 || hoverScroll.get(0).isSwipe || !hoverScroll.get(1).isSwipe
+                || hoverScroll.get(0).pauseAfterMs < 200L
+                || hoverScroll.get(0).y1 >= jungle.startY) {
+            throw new AssertionError("Hover-before-scroll sequence must tap upper chat box first, then swipe up.");
+        }
+        List<AutomationCore.GestureStep> scrollOnly = AutomationCore.buildChatScrollSequence(jungle, false);
+        if (scrollOnly.size() != 1 || !scrollOnly.get(0).isSwipe) {
+            throw new AssertionError("Scroll-only sequence must contain a single upward swipe.");
+        }
+
+        // 3. 2-Stage ChatWakeTracker: completion-gated hover, dual-band auto region, freshness window, external hover
+        AutomationCore.ChatWakeTracker wake = new AutomationCore.ChatWakeTracker();
+        // Stage 1 fires HOVER_AND_SCROLL
+        if (wake.nextAction(false, true, true, 1, 900L, 1000L) != AutomationCore.ChatWakeAction.HOVER_AND_SCROLL) {
+            throw new AssertionError("First unreadable scan must try Hover+Scroll before toggling Chat icon.");
+        }
+        // While hover is still queued/in-flight (not yet marked completed), MUST NOT escalate to TAP_CHAT_ICON!
+        if (wake.nextAction(false, true, true, 1, 3800L, 4000L) != AutomationCore.ChatWakeAction.NONE) {
+            throw new AssertionError("Pending hover must block escalation to TAP_CHAT_ICON.");
+        }
+        // Hover finishes at t=4200ms; a stale OCR frame captured at t=4100ms (before hover finished) must be ignored!
+        wake.markHoverCompleted(4200L, true);
+        if (wake.nextAction(false, true, true, 1, 4100L, 7000L) != AutomationCore.ChatWakeAction.NONE) {
+            throw new AssertionError("OCR frame captured before hover completed must not trigger TAP_CHAT_ICON.");
+        }
+        // If chat was only faded and becomes readable after hover, top-left icon is NEVER tapped!
+        if (wake.nextAction(true, true, true, 1, 4700L, 4800L) != AutomationCore.ChatWakeAction.NONE) {
+            throw new AssertionError("Readable chat must reset wake tracker and return NONE.");
+        }
+
+        // Simulate genuinely closed chat on single fixed region (requiredHoverAttempts = 1)
+        if (wake.nextAction(false, true, true, 1, 10_000L, 10_100L) != AutomationCore.ChatWakeAction.HOVER_AND_SCROLL) {
+            throw new AssertionError("Next unreadable cycle past hover cooldown should start with Hover+Scroll.");
+        }
+        wake.markHoverCompleted(10_800L, true);
+        if (wake.nextAction(false, true, true, 1, 11_500L, 12_000L) != AutomationCore.ChatWakeAction.NONE) {
+            throw new AssertionError("Must wait OPEN_CHAT_AFTER_HOVER_WAIT_MS after hover completion before TAP_CHAT_ICON.");
+        }
+        if (wake.nextAction(false, true, true, 1, 13_400L, 13_500L) != AutomationCore.ChatWakeAction.TAP_CHAT_ICON) {
+            throw new AssertionError("Still-unreadable fresh frame after completed hover should escalate to TAP_CHAT_ICON.");
+        }
+        if (wake.nextAction(false, true, true, 1, 16_000L, 16_100L) != AutomationCore.ChatWakeAction.NONE) {
+            throw new AssertionError("Cooldown must prevent rapid chat toggle loop.");
+        }
+
+        // Dual-band auto-region (requiredHoverAttempts = 2): MUST hover BOTH top & bottom bands before TAP_CHAT_ICON!
+        AutomationCore.ChatWakeTracker dualWake = new AutomationCore.ChatWakeTracker();
+        if (dualWake.nextAction(false, true, true, 2, 1000L, 1100L) != AutomationCore.ChatWakeAction.HOVER_AND_SCROLL) {
+            throw new AssertionError("Auto-region 1st hover should fire.");
+        }
+        dualWake.markHoverCompleted(1600L, true);
+        if (dualWake.nextAction(false, true, true, 2, 4200L, 4300L) != AutomationCore.ChatWakeAction.HOVER_AND_SCROLL) {
+            throw new AssertionError("Auto-region must try 2nd band hover before escalating to TAP_CHAT_ICON.");
+        }
+        dualWake.markHoverCompleted(4800L, true);
+        if (dualWake.nextAction(false, true, true, 2, 7400L, 7500L) != AutomationCore.ChatWakeAction.TAP_CHAT_ICON) {
+            throw new AssertionError("After both auto-region bands failed hover, should escalate to TAP_CHAT_ICON.");
+        }
+
+        // Stale hover freshness ceiling: a hover > HOVER_FRESH_WINDOW_MS old must re-hover, NOT tap Chat icon!
+        AutomationCore.ChatWakeTracker staleWake = new AutomationCore.ChatWakeTracker();
+        if (staleWake.nextAction(false, true, true, 1, 1000L, 1100L) != AutomationCore.ChatWakeAction.HOVER_AND_SCROLL) {
+            throw new AssertionError("Initial hover expected.");
+        }
+        staleWake.markHoverCompleted(1600L, true);
+        if (staleWake.nextAction(false, true, true, 1, 15_000L, 15_100L) != AutomationCore.ChatWakeAction.HOVER_AND_SCROLL) {
+            throw new AssertionError("Stale hover past HOVER_FRESH_WINDOW_MS must trigger a fresh Hover+Scroll, not TAP_CHAT_ICON.");
+        }
+
+        // External hover from autoTicker suppresses redundant wake hover
+        AutomationCore.ChatWakeTracker extWake = new AutomationCore.ChatWakeTracker();
+        extWake.noteExternalHoverDispatched(5000L);
+        if (extWake.nextAction(false, true, true, 1, 5200L, 5300L) != AutomationCore.ChatWakeAction.NONE) {
+            throw new AssertionError("External autoTicker hover should prevent redundant wake hover.");
+        }
+
+        // Hover disabled -> goes straight to TAP_CHAT_ICON
+        AutomationCore.ChatWakeTracker iconOnlyWake = new AutomationCore.ChatWakeTracker();
+        if (iconOnlyWake.nextAction(false, false, true, 1, 1000L, 1100L) != AutomationCore.ChatWakeAction.TAP_CHAT_ICON) {
+            throw new AssertionError("With hover disabled, unreadable chat should tap Chat icon directly.");
+        }
+
+        // 4. Anti-AFK movement combinations (Clover Retribution mobile) + jitter bounds
+        long minDelay = AutomationCore.computeNextAntiAfkDelayMs(5, -1.0);
+        long maxDelay = AutomationCore.computeNextAntiAfkDelayMs(5, 1.0);
+        if (minDelay != (5 * 60_000L - AutomationCore.ANTI_AFK_JITTER_MS)
+                || maxDelay != (5 * 60_000L + AutomationCore.ANTI_AFK_JITTER_MS)) {
+            throw new AssertionError("Anti-AFK jitter bounds unexpected: " + minDelay + " .. " + maxDelay);
+        }
+
+        AutomationCore.NormPoint cornerMove = new AutomationCore.NormPoint(0.02f, 0.96f);
+        AutomationCore.NormPoint jumpPin = new AutomationCore.NormPoint(0.885f, 0.785f);
+        for (int p = 0; p < 4; p++) {
+            List<AutomationCore.GestureStep> full = AutomationCore.buildAntiAfkCombo(
+                AutomationCore.AFK_MODE_FULL_COMBO, p, cornerMove, jumpPin);
+            float netWalkDx = 0f, netWalkDy = 0f, netCamDx = 0f;
+            int walkSteps = 0, jumpSteps = 0, camSteps = 0;
+            for (AutomationCore.GestureStep st : full) {
+                if (st.label.startsWith("afk_walk")) {
+                    walkSteps++;
+                    netWalkDx += (st.x2 - st.x1);
+                    netWalkDy += (st.y2 - st.y1);
+                } else if (st.label.startsWith("afk_jump")) {
+                    jumpSteps++;
+                } else if (st.label.startsWith("afk_cam")) {
+                    camSteps++;
+                    netCamDx += (st.x2 - st.x1);
+                }
+            }
+            if (walkSteps != 2 || jumpSteps < 1 || camSteps != 2) {
+                throw new AssertionError("Full Anti-AFK combo pattern " + p + " missing movement actions.");
+            }
+            if (Math.abs(netWalkDx) > 0.0005f || Math.abs(netWalkDy) > 0.0005f || Math.abs(netCamDx) > 0.0005f) {
+                throw new AssertionError("Full Anti-AFK combo pattern " + p + " is asymmetric (would drift): "
+                    + netWalkDx + "," + netWalkDy + "," + netCamDx);
+            }
+        }
+        List<AutomationCore.GestureStep> walkJumpOnly = AutomationCore.buildAntiAfkCombo(
+            AutomationCore.AFK_MODE_WALK_AND_JUMP, 0, new AutomationCore.NormPoint(0.145f, 0.785f), jumpPin);
+        for (AutomationCore.GestureStep st : walkJumpOnly) {
+            if (st.label.startsWith("afk_cam")) {
+                throw new AssertionError("Walk+Jump mode must not include camera pan.");
+            }
+        }
+        List<AutomationCore.GestureStep> ledgeSafe = AutomationCore.buildAntiAfkCombo(
+            AutomationCore.AFK_MODE_JUMP_AND_CAMERA, 1, new AutomationCore.NormPoint(0.145f, 0.785f), jumpPin);
+        for (AutomationCore.GestureStep st : ledgeSafe) {
+            if (st.label.startsWith("afk_walk")) {
+                throw new AssertionError("Jump+Camera ledge-safe mode must not include thumbstick walk.");
+            }
+        }
+
+        // 5. Teleport Failed / Maturity popup OCR detection + exact OK coordinate extraction
+        // Simulate 1600x900 landscape frame, center crop origin (288, 144), scale=0.703125
+        int fw = 1600, fh = 900, ox = 288, oy = 144;
+        float sc = 720.0f / 1024.0f;
+        List<OcrTextCore.RawLine> tpLines = Arrays.asList(
+            new OcrTextCore.RawLine(120, 40, 580, 90, "Teleport Failed", Collections.<OcrTextCore.RawWord>emptyList()),
+            new OcrTextCore.RawLine(60, 120, 660, 170, "Attempted to teleport to a place that is restricted.",
+                Collections.<OcrTextCore.RawWord>emptyList()),
+            new OcrTextCore.RawLine(220, 180, 500, 220, "(Error Code: 773)",
+                Collections.<OcrTextCore.RawWord>emptyList()),
+            new OcrTextCore.RawLine(300, 290, 420, 340, "Ok",
+                Collections.singletonList(new OcrTextCore.RawWord(320, 295, 400, 335, "Ok")))
+        );
+        TeleportPopupDetector.PopupMatch tpMatch = TeleportPopupDetector.detect(tpLines, ox, oy, sc, fw, fh);
+        if (!tpMatch.detected || !tpMatch.hasButtonCoordinates) {
+            throw new AssertionError("Teleport Failed popup + OK button was not detected.");
+        }
+        float expectedOkX = (ox + 360f / sc) / fw;
+        float expectedOkY = (oy + 315f / sc) / fh;
+        if (Math.abs(tpMatch.buttonNormX - expectedOkX) > 0.01f || Math.abs(tpMatch.buttonNormY - expectedOkY) > 0.01f) {
+            throw new AssertionError("OK button normalized coordinates inaccurate: " + tpMatch.buttonNormX + "," + tpMatch.buttonNormY);
+        }
+
+        // Popup detected even if OK button text is unreadable -> falls back cleanly (hasButtonCoordinates=false)
+        List<OcrTextCore.RawLine> noOkLines = Collections.singletonList(
+            new OcrTextCore.RawLine(80, 60, 620, 140, "Failed to teleport to restricted place", Collections.<OcrTextCore.RawWord>emptyList())
+        );
+        TeleportPopupDetector.PopupMatch fallbackMatch = TeleportPopupDetector.detect(noOkLines, ox, oy, sc, fw, fh);
+        if (!fallbackMatch.detected || fallbackMatch.hasButtonCoordinates) {
+            throw new AssertionError("Failed to teleport without readable OK must signal pin fallback.");
+        }
+
+        // Full Disconnect modal (Error 277 with Leave + Reconnect) must NOT trigger teleport dismiss
+        List<OcrTextCore.RawLine> dcLines = Arrays.asList(
+            new OcrTextCore.RawLine(120, 40, 560, 90, "Disconnected", Collections.<OcrTextCore.RawWord>emptyList()),
+            new OcrTextCore.RawLine(80, 120, 620, 180, "Please check your internet connection (Error Code: 277)",
+                Collections.<OcrTextCore.RawWord>emptyList()),
+            new OcrTextCore.RawLine(180, 290, 300, 340, "Leave", Collections.<OcrTextCore.RawWord>emptyList()),
+            new OcrTextCore.RawLine(420, 290, 560, 340, "Reconnect", Collections.<OcrTextCore.RawWord>emptyList())
+        );
+        if (TeleportPopupDetector.detect(dcLines, ox, oy, sc, fw, fh).detected) {
+            throw new AssertionError("Normal Disconnect Error 277 modal must not trigger Failed-to-Teleport dismiss.");
+        }
     }
 
     private static void verifyOcrTextCore() {

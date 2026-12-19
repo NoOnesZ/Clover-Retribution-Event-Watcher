@@ -8,5 +8,8 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowSoftInputMode">adjustResize</item>
     </style>
-    <string name="include_common_events">Sertakan event yang diabaikan secara default</string>
+    <string name="include_common_events">Include events ignored by default</string>
+    <string name="accessibility_service_label">Clover Event Detector (Auto Touch)</string>
+    <string name="accessibility_service_desc">Hovers and scrolls Clover Retribution chat to the latest event, dismisses Failed to Teleport popups, and runs movement Anti-AFK strictly while Roblox is active.</string>
+    <string name="pin_overlay_title">Adjust Pins</string>
 </resources>

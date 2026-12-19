@@ -57,7 +57,7 @@ final class DiscordWebhook {
     }
 
     static void sendTest(URI uri, String privateServerCode, String userId) throws Exception {
-        post(uri, buildPayload("Clover Event Detector", "Webhook Android terhubung.", 0x3B82F6, privateServerCode, userId));
+        post(uri, buildPayload("Clover Event Detector", "Android webhook connected.", 0x3B82F6, privateServerCode, userId));
     }
 
     static JSONObject buildEventPayload(EventMatcher.Detection event, String privateServerCode, String userId) throws Exception {
@@ -174,12 +174,12 @@ final class DiscordWebhook {
 
     static String explainFailure(Exception error) {
         if (error instanceof HttpFailure) {
-            return "Discord menolak webhook (HTTP " + ((HttpFailure) error).code + ").";
+            return "Discord rejected the webhook (HTTP " + ((HttpFailure) error).code + ").";
         }
         if (error instanceof InterruptedException) {
-            return "Pengiriman Discord dibatalkan.";
+            return "Discord delivery cancelled.";
         }
-        return "Discord tidak bisa dihubungi. Periksa koneksi.";
+        return "Could not reach Discord. Check your internet connection.";
     }
 
     private static final class HttpFailure extends IOException {

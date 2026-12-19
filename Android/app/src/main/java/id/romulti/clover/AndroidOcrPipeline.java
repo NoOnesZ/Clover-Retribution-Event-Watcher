@@ -51,6 +51,58 @@ final class AndroidOcrPipeline {
         }
     }
 
+    static final class ModalCrop {
+        final Bitmap bitmap;
+        final int originX;
+        final int originY;
+        final float scale;
+        final int frameWidth;
+        final int frameHeight;
+
+        ModalCrop(Bitmap bitmap, int originX, int originY, float scale, int frameWidth, int frameHeight) {
+            this.bitmap = bitmap;
+            this.originX = originX;
+            this.originY = originY;
+            this.scale = scale;
+            this.frameWidth = frameWidth;
+            this.frameHeight = frameHeight;
+        }
+
+        boolean isUsable() {
+            return bitmap != null && !bitmap.isRecycled();
+        }
+
+        void recycle() {
+            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+        }
+    }
+
+    static ModalCrop prepareCenterModalCrop(Bitmap frame, int frameWidth, int frameHeight) {
+        if (frame == null || frameWidth < 64 || frameHeight < 64) return null;
+        int x = Math.max(0, (int) Math.floor(frameWidth * 0.18));
+        int y = Math.max(0, (int) Math.floor(frameHeight * 0.16));
+        int right = Math.min(frameWidth, (int) Math.ceil(frameWidth * 0.82));
+        int bottom = Math.min(frameHeight, (int) Math.ceil(frameHeight * 0.84));
+        int w = Math.max(1, right - x);
+        int h = Math.max(1, bottom - y);
+
+        Bitmap raw = Bitmap.createBitmap(frame, x, y, w, h);
+        try {
+            if (w <= 720) {
+                return new ModalCrop(raw, x, y, 1.0f, frameWidth, frameHeight);
+            }
+            float scale = 720.0f / (float) w;
+            int dstW = Math.max(2, Math.round(w * scale));
+            int dstH = Math.max(2, Math.round(h * scale));
+            Bitmap scaled = Bitmap.createScaledBitmap(raw, dstW, dstH, true);
+            if (scaled != raw) raw.recycle();
+            return new ModalCrop(scaled, x, y, scale, frameWidth, frameHeight);
+        } catch (RuntimeException | Error failure) {
+            if (!raw.isRecycled()) raw.recycle();
+            throw failure;
+        }
+    }
+
     static BandPasses prepareBandPasses(Bitmap frame, int frameWidth, int frameHeight, boolean top) {
         int y = top ? 0 : (int) (frameHeight * 0.48);
         int bottom = top ? (int) (frameHeight * 0.52) : frameHeight;
@@ -179,8 +231,7 @@ final class AndroidOcrPipeline {
         return extractPositionedLines(text, passTag, scale, pad, rawCropWidth, 0);
     }
 
-    static List<OcrTextCore.PositionedLine> extractPositionedLines(
-            Text text, String passTag, int scale, int pad, int rawCropWidth, int originY) {
+    static List<OcrTextCore.RawLine> extractRawLines(Text text) {
         List<OcrTextCore.RawLine> rawLines = new ArrayList<>();
         if (text != null) {
             for (Text.TextBlock block : text.getTextBlocks()) {
@@ -199,7 +250,12 @@ final class AndroidOcrPipeline {
                 }
             }
         }
-        return OcrTextCore.filterAndNormalizeLines(rawLines, passTag, scale, pad, rawCropWidth, originY);
+        return rawLines;
+    }
+
+    static List<OcrTextCore.PositionedLine> extractPositionedLines(
+            Text text, String passTag, int scale, int pad, int rawCropWidth, int originY) {
+        return OcrTextCore.filterAndNormalizeLines(extractRawLines(text), passTag, scale, pad, rawCropWidth, originY);
     }
 
     private AndroidOcrPipeline() {}
