@@ -21,3 +21,9 @@ key.properties
 build/
 bin/
 obj/
+
+# Local AI agent instructions
+AGENTS.md
+AGENT.md
+agents.md
+agent.md
