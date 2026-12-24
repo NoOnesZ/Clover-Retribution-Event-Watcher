@@ -15,39 +15,44 @@ import java.util.List;
  */
 final class AndroidOcrPipeline {
     static final class BandPasses {
-        final Bitmap cleanPass;
-        final Bitmap isolatedPass;
-        final Bitmap purplePass;
-        final Bitmap accentPass;
-        final int scale;
-        final int purpleScale;
-        final int accentScale;
-        final int pad;
+        // Keep the small crop while ML Kit reads one upscaled pass at a time.
+        // Both screen regions still come from exactly the same frame.
+        private final Bitmap crop;
+        private int[] pixels;
         final int rawCropWidth;
         final int originY;
         final String bandTag;
+        final int pad = OcrTextCore.PAD_PX;
+        int scale;
 
-        BandPasses(Bitmap cleanPass, Bitmap isolatedPass, Bitmap purplePass, Bitmap accentPass,
-                int scale, int purpleScale, int accentScale, int pad, int rawCropWidth,
-                int originY, String bandTag) {
-            this.cleanPass = cleanPass;
-            this.isolatedPass = isolatedPass;
-            this.purplePass = purplePass;
-            this.accentPass = accentPass;
-            this.scale = scale;
-            this.purpleScale = purpleScale;
-            this.accentScale = accentScale;
-            this.pad = pad;
-            this.rawCropWidth = rawCropWidth;
+        BandPasses(Bitmap crop, int originY, String bandTag) {
+            this.crop = crop;
+            this.rawCropWidth = crop.getWidth();
             this.originY = originY;
             this.bandTag = bandTag;
         }
 
+        Bitmap render(int pass, boolean lowMemory) {
+            int w = rawCropWidth, h = crop.getHeight();
+            if (pixels == null) {
+                pixels = new int[w * h];
+                crop.getPixels(pixels, 0, w, 0, 0, w, h);
+            }
+            scale = OcrTextCore.passScale(OcrTextCore.computeUpscaleFactor(w, h), lowMemory);
+            if (pass == 1) return buildCleanUpscaled(crop, pixels, scale, pad);
+            if (pass == 2) return buildUpscaledFromPixels(
+                OcrTextCore.isolateOutlinedChatPixels(pixels, w, h), w, h, scale, pad, w);
+            int[] mask = pass == 3 ? OcrTextCore.isolatePurpleEventPixels(pixels, w, h)
+                : OcrTextCore.isolatePriorityAccentPixels(pixels, w, h);
+            int width = OcrTextCore.colorWidth(mask, w, h);
+            if (width == 0) return null;
+            scale = OcrTextCore.passScale(OcrTextCore.colorScale(width, h), lowMemory);
+            return buildUpscaledFromPixels(mask, width, h, scale, pad, w);
+        }
+
         void recycle() {
-            if (cleanPass != null && !cleanPass.isRecycled()) cleanPass.recycle();
-            if (isolatedPass != null && !isolatedPass.isRecycled()) isolatedPass.recycle();
-            if (purplePass != null && !purplePass.isRecycled()) purplePass.recycle();
-            if (accentPass != null && !accentPass.isRecycled()) accentPass.recycle();
+            pixels = null;
+            if (!crop.isRecycled()) crop.recycle();
         }
     }
 
@@ -110,55 +115,7 @@ final class AndroidOcrPipeline {
         int cropWidth = Math.max(1, Math.min(frameWidth, (int) Math.round(frameWidth * widthRatio)));
         int cropHeight = Math.max(1, Math.min(frameHeight - y, bottom - y));
 
-        Bitmap rawCrop = Bitmap.createBitmap(frame, 0, y, cropWidth, cropHeight);
-        try {
-            return prepareCropPasses(rawCrop, y, top ? "top" : "bot");
-        } finally {
-            rawCrop.recycle();
-        }
-    }
-
-    static BandPasses prepareCropPasses(Bitmap rawCrop) {
-        return prepareCropPasses(rawCrop, 0, "crop");
-    }
-
-    static BandPasses prepareCropPasses(Bitmap rawCrop, int originY, String bandTag) {
-        int cropW = rawCrop.getWidth();
-        int cropH = rawCrop.getHeight();
-        int scale = OcrTextCore.computeUpscaleFactor(cropW, cropH);
-        int pad = OcrTextCore.PAD_PX;
-        int[] rawPixels = new int[cropW * cropH];
-        rawCrop.getPixels(rawPixels, 0, cropW, 0, 0, cropW, cropH);
-
-        Bitmap cleanPass = null;
-        Bitmap isolatedPass = null;
-        Bitmap purplePass = null;
-        Bitmap accentPass = null;
-        try {
-            cleanPass = buildCleanUpscaled(rawCrop, rawPixels, scale, pad);
-            isolatedPass = buildUpscaledFromPixels(
-                OcrTextCore.isolateOutlinedChatPixels(rawPixels, cropW, cropH), cropW, cropH, scale, pad, cropW);
-            int[] purplePixels = OcrTextCore.isolatePurpleEventPixels(rawPixels, cropW, cropH);
-            int purpleW = OcrTextCore.colorWidth(purplePixels, cropW, cropH);
-            int purpleScale = OcrTextCore.colorScale(purpleW, cropH);
-            if (purpleW > 0) {
-                purplePass = buildUpscaledFromPixels(purplePixels, purpleW, cropH, purpleScale, pad, cropW);
-            }
-            int[] accentPixels = OcrTextCore.isolatePriorityAccentPixels(rawPixels, cropW, cropH);
-            int accentW = OcrTextCore.colorWidth(accentPixels, cropW, cropH);
-            int accentScale = OcrTextCore.colorScale(accentW, cropH);
-            if (accentW > 0) {
-                accentPass = buildUpscaledFromPixels(accentPixels, accentW, cropH, accentScale, pad, cropW);
-            }
-            return new BandPasses(cleanPass, isolatedPass, purplePass, accentPass,
-                scale, purpleScale, accentScale, pad, cropW, originY, bandTag);
-        } catch (RuntimeException | Error failure) {
-            if (cleanPass != null && !cleanPass.isRecycled()) cleanPass.recycle();
-            if (isolatedPass != null && !isolatedPass.isRecycled()) isolatedPass.recycle();
-            if (purplePass != null && !purplePass.isRecycled()) purplePass.recycle();
-            if (accentPass != null && !accentPass.isRecycled()) accentPass.recycle();
-            throw failure;
-        }
+        return new BandPasses(Bitmap.createBitmap(frame, 0, y, cropWidth, cropHeight), y, top ? "top" : "bot");
     }
 
     private static Bitmap buildCleanUpscaled(Bitmap rawCrop, int[] rawPixels, int scale, int pad) {

@@ -1,6 +1,7 @@
 package id.romulti.clover;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -79,6 +80,11 @@ public final class WatchService extends Service {
     private int generation;
     private long nextScan;
     private long lastFrame;
+    private long lastProgress;
+    private long lastRecovery;
+    private volatile long trimUntil;
+    private static final String SESSION_OPEN = "capture_session_open";
+    private static final int INTERRUPTED_ID = 22;
     private int scanCounter;
     private boolean lastScanUnreadable;
     private Boolean lastReadableTopBand;
@@ -123,8 +129,32 @@ public final class WatchService extends Service {
         @Override
         public void run() {
             if (!active) return;
-            if (isVisible && SystemClock.elapsedRealtime() - lastFrame >= 12000) {
-                setStatus("Active · no frame yet. Check the Roblox window and screen-sharing permission.");
+            long now = SystemClock.elapsedRealtime();
+            if (isVisible && OcrTextCore.needsRecovery(now, lastFrame, inFlight, lastProgress, lastRecovery)) {
+                lastRecovery = now;
+                if (inFlight) {
+                    // Invalidate only the stalled OCR job. Its late callback owns its bitmap.
+                    try {
+                        TextRecognizer replacement = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+                        TextRecognizer old = recognizer;
+                        recognizer = replacement;
+                        invalidateFrame();
+                        old.close();
+                        setStatus("Active · restarted stalled OCR.");
+                    } catch (RuntimeException failure) {
+                        setStatus("Active · retrying OCR recovery.");
+                    }
+                } else if (display != null && reader != null) {
+                    // Reattach to the same projection. No fresh consent token is created.
+                    try {
+                        display.setSurface(null);
+                        display.setSurface(reader.getSurface());
+                        nextScan = 0;
+                        setStatus("Active · waiting for the next screen frame.");
+                    } catch (RuntimeException failure) {
+                        setStatus("Active · retrying the capture surface.");
+                    }
+                }
             }
             worker.postDelayed(this, 6000);
         }
@@ -181,12 +211,40 @@ public final class WatchService extends Service {
             includeCommon = settings.getBoolean(DetectorSettings.COMMON, false);
             active = true;
             running = true;
+            settings.edit().putBoolean(SESSION_OPEN, true).apply();
+            getSystemService(NotificationManager.class).cancel(INTERRUPTED_ID);
             setStatus("Active · waiting for Roblox frame.");
             worker.post(() -> startProjection(result, permission));
         } catch (RuntimeException failure) {
             end("Failed to start capture. Reopen the app and grant screen capture permission.");
         }
         return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN)
+            trimUntil = SystemClock.elapsedRealtime() + 30000;
+    }
+
+    // Android may rebind the touch service after killing the shared process.
+    // The previous screen-sharing token cannot be used by the new process.
+    static void reportInterruptedCapture(android.content.Context context) {
+        SharedPreferences prefs = DetectorSettings.get(context);
+        if (running || !prefs.getBoolean(SESSION_OPEN, false)) return;
+        String message = "Monitoring interrupted. Tap Start to share the screen again.";
+        prefs.edit().remove(SESSION_OPEN).putString(DetectorSettings.STATUS, message).apply();
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null || !manager.areNotificationsEnabled()) return;
+        PendingIntent open = PendingIntent.getActivity(context, 1, new Intent(context, MainActivity.class),
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        manager.createNotificationChannel(new NotificationChannel(
+            CHANNEL, "Clover screen capture", NotificationManager.IMPORTANCE_LOW));
+        manager.notify(INTERRUPTED_ID, new Notification.Builder(context, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_media_pause)
+            .setContentTitle("Clover monitoring stopped")
+            .setContentText(message).setContentIntent(open).setAutoCancel(true).build());
     }
 
     private Notification createNotification() {
@@ -273,13 +331,18 @@ public final class WatchService extends Service {
             }
             if (reader != null) reader.close();
             reader = replacement;
-            nextScan = 0;
-            generation++;
-            rowMemory.clear();
+            invalidateFrame();
         } catch (RuntimeException failure) {
             if (replacement != null) replacement.close();
             end("Capture failed to resize display. Restart monitoring.");
         }
+    }
+
+    private void invalidateFrame() {
+        generation++;
+        inFlight = false;
+        nextScan = 0;
+        rowMemory.clear();
     }
 
     private void onFrame(ImageReader source) {
@@ -295,13 +358,20 @@ public final class WatchService extends Service {
                 setStatus("Active · waiting for Roblox in landscape.");
                 return;
             }
+            if (now >= trimUntil) {
+                ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+                getSystemService(ActivityManager.class).getMemoryInfo(info);
+                if (info.lowMemory) trimUntil = now + 30000;
+            }
             boolean wantModal = shouldScanTeleportPopup(now);
             scanCounter++;
             FrameCrops crops = cropChat(image, wantModal);
+            lastProgress = now;
             inFlight = true;
             recognizeBand(crops.bands, crops.modalCrop, 0, new ArrayList<>(), generation, now);
-        } catch (RuntimeException failure) {
-            inFlight = false;
+        } catch (RuntimeException | OutOfMemoryError failure) {
+            if (failure instanceof OutOfMemoryError) trimUntil = SystemClock.elapsedRealtime() + 30000;
+            if (!inFlight) nextScan = SystemClock.elapsedRealtime() + SCAN_MS;
             setStatus("Active · failed to read frame. Retrying scan.");
         }
     }
@@ -351,13 +421,18 @@ public final class WatchService extends Service {
             int frameGeneration,
             long frameCapturedAtMs) {
         if (!active || frameGeneration != generation || !isVisible) {
-            recycleBands(bands, index);
-            if (modalCrop != null) modalCrop.recycle();
-            inFlight = false;
+            discardFrame(bands, modalCrop, index, frameGeneration);
             return;
         }
         if (index == bands.size()) {
-            boolean chatReadable = onRecognized(rowMemory.recover(allPositioned, frameCapturedAtMs));
+            boolean chatReadable;
+            try {
+                chatReadable = onRecognized(rowMemory.recover(allPositioned, frameCapturedAtMs));
+            } catch (RuntimeException invalidFrame) {
+                discardFrame(bands, modalCrop, index, frameGeneration);
+                setStatus("Active · retrying chat scan.");
+                return;
+            }
             if (modalCrop != null && modalCrop.isUsable()) {
                 recognizeTeleportModal(modalCrop, chatReadable, frameGeneration, frameCapturedAtMs);
             } else {
@@ -368,137 +443,64 @@ public final class WatchService extends Service {
             return;
         }
 
-        AndroidOcrPipeline.BandPasses band = bands.get(index);
-        try {
-            recognizer.process(InputImage.fromBitmap(band.cleanPass, 0)).addOnCompleteListener(command -> {
-                if (!worker.post(command)) command.run();
-            }, task1 -> {
-                if (!band.cleanPass.isRecycled()) band.cleanPass.recycle();
-                if (!active || frameGeneration != generation || !isVisible) {
-                    recycleBands(bands, index);
-                    if (modalCrop != null) modalCrop.recycle();
-                    inFlight = false;
-                    return;
-                }
-                List<OcrTextCore.PositionedLine> pass1 = task1.isSuccessful()
-                    ? AndroidOcrPipeline.extractPositionedLines(
-                        task1.getResult(), band.bandTag + ":p1", band.scale, band.pad, band.rawCropWidth, band.originY)
-                    : null;
-
-                try {
-                    recognizer.process(InputImage.fromBitmap(band.isolatedPass, 0)).addOnCompleteListener(command -> {
-                        if (!worker.post(command)) command.run();
-                    }, task2 -> {
-                        if (!band.isolatedPass.isRecycled()) band.isolatedPass.recycle();
-                        if (!active || frameGeneration != generation || !isVisible) {
-                            recycleBands(bands, index);
-                            if (modalCrop != null) modalCrop.recycle();
-                            inFlight = false;
-                            return;
-                        }
-                        List<OcrTextCore.PositionedLine> pass2 = task2.isSuccessful()
-                            ? AndroidOcrPipeline.extractPositionedLines(
-                                task2.getResult(), band.bandTag + ":p2", band.scale, band.pad, band.rawCropWidth, band.originY)
-                            : null;
-                        if (pass1 == null && pass2 == null) {
-                            recycleBands(bands, index);
-                            if (modalCrop != null) modalCrop.recycle();
-                            inFlight = false;
-                            if (active) setStatus("Active · OCR failed. Retrying scan.");
-                            return;
-                        }
-                        List<OcrTextCore.PositionedLine> merged = OcrTextCore.mergePasses(pass1, pass2);
-                        runPurplePass(bands, modalCrop, index, allPositioned, merged, frameGeneration, frameCapturedAtMs);
-                    });
-                } catch (RuntimeException failure) {
-                    recycleBands(bands, index);
-                    if (modalCrop != null) modalCrop.recycle();
-                    inFlight = false;
-                    if (active) setStatus("Active · OCR failed. Retrying scan.");
-                }
-            });
-        } catch (RuntimeException failure) {
-            recycleBands(bands, index);
-            if (modalCrop != null) modalCrop.recycle();
-            inFlight = false;
-            if (active) setStatus("Active · OCR failed. Retrying scan.");
-        }
+        recognizePass(bands, modalCrop, index, allPositioned, new ArrayList<>(), 1,
+            frameGeneration, frameCapturedAtMs);
     }
 
-    private void runPurplePass(
-            List<AndroidOcrPipeline.BandPasses> bands,
-            AndroidOcrPipeline.ModalCrop modalCrop,
-            int index,
-            List<OcrTextCore.PositionedLine> allPositioned,
-            List<OcrTextCore.PositionedLine> merged,
-            int frameGeneration,
-            long frameCapturedAtMs) {
-        AndroidOcrPipeline.BandPasses band = bands.get(index);
-        if (band.purplePass == null || band.purplePass.isRecycled()) {
-            runAccentPass(bands, modalCrop, index, allPositioned, merged, frameGeneration, frameCapturedAtMs);
+    private void recognizePass(List<AndroidOcrPipeline.BandPasses> bands,
+            AndroidOcrPipeline.ModalCrop modalCrop, int index,
+            List<OcrTextCore.PositionedLine> all, List<OcrTextCore.PositionedLine> merged,
+            int pass, int epoch, long capturedAt) {
+        if (pass > 4) {
+            appendBandAndContinue(bands, modalCrop, index, all, merged, epoch, capturedAt);
             return;
         }
+        AndroidOcrPipeline.BandPasses band = bands.get(index);
+        Bitmap bitmap;
         try {
-            recognizer.process(InputImage.fromBitmap(band.purplePass, 0)).addOnCompleteListener(command -> {
-                if (!worker.post(command)) command.run();
-            }, task3 -> {
-                if (!band.purplePass.isRecycled()) band.purplePass.recycle();
-                if (!active || frameGeneration != generation || !isVisible) {
-                    recycleBands(bands, index);
-                    if (modalCrop != null) modalCrop.recycle();
-                    inFlight = false;
-                    return;
-                }
-                List<OcrTextCore.PositionedLine> nextMerged = merged;
-                if (task3.isSuccessful()) {
-                    List<OcrTextCore.PositionedLine> pass3 = AndroidOcrPipeline.extractPositionedLines(
-                        task3.getResult(), band.bandTag + ":p3", band.purpleScale, band.pad, band.rawCropWidth, band.originY);
-                    nextMerged = OcrTextCore.mergePasses(merged, pass3);
-                }
-                runAccentPass(bands, modalCrop, index, allPositioned, nextMerged, frameGeneration, frameCapturedAtMs);
-            });
-        } catch (RuntimeException failure) {
-            if (!band.purplePass.isRecycled()) band.purplePass.recycle();
-            runAccentPass(bands, modalCrop, index, allPositioned, merged, frameGeneration, frameCapturedAtMs);
+            bitmap = band.render(pass, SystemClock.elapsedRealtime() < trimUntil);
+        } catch (RuntimeException | OutOfMemoryError failed) {
+            trimUntil = SystemClock.elapsedRealtime() + 30000;
+            discardFrame(bands, modalCrop, index, epoch);
+            if (active) setStatus("Active · retrying after frame allocation failed.");
+            return;
         }
+        if (bitmap != null) {
+            try {
+                lastProgress = SystemClock.elapsedRealtime();
+                recognizer.process(InputImage.fromBitmap(bitmap, 0)).addOnCompleteListener(command -> {
+                    if (!worker.post(command)) command.run();
+                }, task -> {
+                    bitmap.recycle();
+                    if (!active || epoch != generation || !isVisible) {
+                        discardFrame(bands, modalCrop, index, epoch);
+                        return;
+                    }
+                    List<OcrTextCore.PositionedLine> next = merged;
+                    if (task.isSuccessful()) {
+                        try {
+                            next = OcrTextCore.mergePasses(merged, AndroidOcrPipeline.extractPositionedLines(
+                                task.getResult(), band.bandTag + ":p" + pass, band.scale, band.pad,
+                                band.rawCropWidth, band.originY));
+                        } catch (RuntimeException badRead) {
+                            // Continue with the other passes, even if this OCR result was malformed.
+                        }
+                    }
+                    recognizePass(bands, modalCrop, index, all, next, pass + 1, epoch, capturedAt);
+                });
+                return;
+            } catch (RuntimeException rejected) {
+                bitmap.recycle();
+            }
+        }
+        recognizePass(bands, modalCrop, index, all, merged, pass + 1, epoch, capturedAt);
     }
 
-    private void runAccentPass(
-            List<AndroidOcrPipeline.BandPasses> bands,
-            AndroidOcrPipeline.ModalCrop modalCrop,
-            int index,
-            List<OcrTextCore.PositionedLine> allPositioned,
-            List<OcrTextCore.PositionedLine> merged,
-            int frameGeneration,
-            long frameCapturedAtMs) {
-        AndroidOcrPipeline.BandPasses band = bands.get(index);
-        if (band.accentPass == null || band.accentPass.isRecycled()) {
-            appendBandAndContinue(bands, modalCrop, index, allPositioned, merged, frameGeneration, frameCapturedAtMs);
-            return;
-        }
-        try {
-            recognizer.process(InputImage.fromBitmap(band.accentPass, 0)).addOnCompleteListener(command -> {
-                if (!worker.post(command)) command.run();
-            }, task4 -> {
-                if (!band.accentPass.isRecycled()) band.accentPass.recycle();
-                if (!active || frameGeneration != generation || !isVisible) {
-                    recycleBands(bands, index);
-                    if (modalCrop != null) modalCrop.recycle();
-                    inFlight = false;
-                    return;
-                }
-                List<OcrTextCore.PositionedLine> finalMerged = merged;
-                if (task4.isSuccessful()) {
-                    List<OcrTextCore.PositionedLine> pass4 = AndroidOcrPipeline.extractPositionedLines(
-                        task4.getResult(), band.bandTag + ":p4", band.accentScale, band.pad, band.rawCropWidth, band.originY);
-                    finalMerged = OcrTextCore.mergePasses(merged, pass4);
-                }
-                appendBandAndContinue(bands, modalCrop, index, allPositioned, finalMerged, frameGeneration, frameCapturedAtMs);
-            });
-        } catch (RuntimeException failure) {
-            if (!band.accentPass.isRecycled()) band.accentPass.recycle();
-            appendBandAndContinue(bands, modalCrop, index, allPositioned, merged, frameGeneration, frameCapturedAtMs);
-        }
+    private void discardFrame(List<AndroidOcrPipeline.BandPasses> bands,
+            AndroidOcrPipeline.ModalCrop modalCrop, int index, int epoch) {
+        recycleBands(bands, index);
+        if (modalCrop != null) modalCrop.recycle();
+        if (generation == epoch) inFlight = false;
     }
 
     private void appendBandAndContinue(
@@ -522,12 +524,14 @@ public final class WatchService extends Service {
             int frameGeneration,
             long frameCapturedAtMs) {
         try {
+            lastProgress = SystemClock.elapsedRealtime();
             recognizer.process(InputImage.fromBitmap(modalCrop.bitmap, 0)).addOnCompleteListener(command -> {
                 if (!worker.post(command)) command.run();
             }, task -> {
                 modalCrop.recycle();
+                if (frameGeneration != generation) return;
                 inFlight = false;
-                if (!active || frameGeneration != generation || !isVisible) return;
+                if (!active || !isVisible) return;
                 long now = SystemClock.elapsedRealtime();
                 boolean teleportDetected = false;
 
@@ -857,6 +861,7 @@ public final class WatchService extends Service {
     public void onDestroy() {
         active = false;
         running = false;
+        settings.edit().remove(SESSION_OPEN).apply();
         CloverAutoService.clearPendingGestures();
         delivery.shutdownNow();
         stopForeground(STOP_FOREGROUND_REMOVE);

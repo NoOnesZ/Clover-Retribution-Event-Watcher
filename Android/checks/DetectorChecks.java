@@ -45,6 +45,19 @@ public final class DetectorChecks {
         }
 
         verifyOcrTextCore();
+        // An hour of empty chat with healthy frames should never reset capture.
+        for (long t = 3000; t <= 3600000; t += 3000) {
+            if (OcrTextCore.needsRecovery(t, t - 100, false, 0, 0)
+                    || OcrTextCore.needsRecovery(t, t - 100, true, t - 2000, 0))
+                throw new AssertionError("healthy stream reset");
+        }
+        if (!OcrTextCore.needsRecovery(60000, 30000, false, 0, 0)
+                || !OcrTextCore.needsRecovery(60000, 59999, true, 20000, 0)
+                || OcrTextCore.needsRecovery(60000, 10000, true, 10000, 50000))
+            throw new AssertionError("stalled capture recovery or cooldown");
+        if (OcrTextCore.passScale(4, true) != 2 || OcrTextCore.passScale(4, false) != 4
+                || OcrTextCore.passScale(1, true) != 1)
+            throw new AssertionError("memory pressure scaling");
         verifyCompetingReads();
         verifyAuditCases();
         verifyAutomationAndTeleportPopup();

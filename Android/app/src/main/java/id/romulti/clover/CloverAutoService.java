@@ -130,6 +130,7 @@ public final class CloverAutoService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        WatchService.reportInterruptedCapture(this);
         activeInstance = this;
         lastKnownPackage = resolveForegroundPackage();
         DetectorSettings.get(this).edit().putBoolean(DetectorSettings.SERVICE_CONNECTED, true).apply();

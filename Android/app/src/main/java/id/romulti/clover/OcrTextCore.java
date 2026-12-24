@@ -691,5 +691,15 @@ final class OcrTextCore {
             || lower.contains("unlock chat") || lower.contains("to chat click");
     }
 
+    // Visibility and user consent are checked by the service. No dependency on
+    // readable chat, detections or notification activity.
+    static boolean needsRecovery(long now, long lastFrame, boolean scanning, long lastProgress, long lastRecovery) {
+        return now - lastRecovery >= 30000 && now - (scanning ? lastProgress : lastFrame) >= 30000;
+    }
+
+    static int passScale(int desired, boolean lowMemory) {
+        return lowMemory ? Math.min(2, desired) : desired;
+    }
+
     private OcrTextCore() {}
 }
