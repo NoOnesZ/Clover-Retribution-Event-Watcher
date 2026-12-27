@@ -53,7 +53,7 @@ namespace CloverEventWatcher
 
         public string Id { get { return "clover-event-watcher"; } }
         public string DisplayName { get { return "Clover Event Watcher"; } }
-        public string Version { get { return "1.6.3"; } }
+        public string Version { get { return "1.7.0"; } }
         public bool HasActiveBackgroundWork { get { return _watcherRunning; } }
 
         internal IRoMultiHost Host { get { return _host; } }

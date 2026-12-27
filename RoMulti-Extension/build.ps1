@@ -42,7 +42,7 @@ $refs = @(
     "/r:$winMd\Windows.Storage.winmd"
 )
 
-$sources = @("NativeMethods", "CloverConfig", "EventCatalog", "ChatOcrEngine", "DiscordNotifier", "RobloxLogTracker", "CloverExtension", "CloverView") |
+$sources = @("NativeMethods", "CloverConfig", "EventCatalog", "ChatOcrEngine", "DiscordNotifier", "RobloxLogTracker", "CloverExtension", "CloverStyles", "CloverView") |
     ForEach-Object { Join-Path $root "src\$_.cs" }
 
 & $csc /nologo /target:library /platform:x64 /optimize+ /debug- "/out:$OutDll" @refs @sources

@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
@@ -17,11 +19,14 @@ namespace CloverEventWatcher
         private readonly CloverExtension _ext;
         private readonly ExtensionThemePalette _theme;
         private readonly ObservableCollection<string> _logItems = new ObservableCollection<string>();
-        private readonly Dictionary<string, Button> _ruleButtons = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RuleRow> _ruleRows = new Dictionary<string, RuleRow>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<RadioButton> _filters = new List<RadioButton>();
 
         private Button _toggleWatcherBtn;
-        private TextBlock _statusBadgeText;
-        private Border _statusBadge;
+        private Run _statusText;
+        private TextBox _ruleSearch;
+        private TextBlock _noRules;
+        private bool _loading;
         private CheckBox _useSharedWebhookCheck;
         private TextBox _webhookBox;
         private TextBox _pingBox;
@@ -38,6 +43,7 @@ namespace CloverEventWatcher
         private Button _testCapBtn;
         private Button _wakeCapBtn;
         private Image _capturePreviewImage;
+        private TextBlock _capturePreviewEmpty;
         private TextBlock _captureStatusText;
         private TextBox _captureOcrBox;
         private volatile bool _detached;
@@ -73,89 +79,39 @@ namespace CloverEventWatcher
             _ext.InstancesRefreshed -= _onInstancesRefreshed;
         }
 
+        private sealed class RuleRow
+        {
+            public EventRule Rule;
+            public Border Box;
+            public EventAlertLevel Level;
+            public Dictionary<EventAlertLevel, RadioButton> Choices = new Dictionary<EventAlertLevel, RadioButton>();
+        }
+
         private void BuildUi()
         {
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // Responsive 2-row header so primary buttons never clip at MainWindow MinWidth=980px
-            var header = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
-            var titleRow = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 6) };
-            titleRow.Children.Add(new TextBlock
-            {
-                Text = "Clover Event Watcher",
-                FontSize = 15,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _theme.TextPrimary,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 8, 0)
-            });
-
-            _statusBadgeText = new TextBlock { FontSize = 11, FontWeight = FontWeights.SemiBold };
-            _statusBadge = new Border
-            {
-                CornerRadius = new CornerRadius(8),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 2, 8, 2),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = _statusBadgeText
-            };
-            titleRow.Children.Add(_statusBadge);
-
-            string ocrLang = ChatOcrEngine.GetAvailableOcrLanguage() ?? "None";
-            titleRow.Children.Add(new TextBlock
-            {
-                Text = "OCR: " + ocrLang,
-                FontSize = 11.5,
-                Foreground = _theme.TextSecondary,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 0, 0, 0)
-            });
-            header.Children.Add(titleRow);
-
-            var actionRow = new WrapPanel { Orientation = Orientation.Horizontal };
-            _toggleWatcherBtn = MakeButton("Start Watcher", _theme.AccentBlueBg, _theme.AccentBlue, _theme.AccentBlue);
-            _toggleWatcherBtn.FontWeight = FontWeights.SemiBold;
-            _toggleWatcherBtn.Margin = new Thickness(0, 0, 6, 4);
-            _toggleWatcherBtn.Click += (s, e) =>
-            {
-                SaveControlsToConfig();
-                if (_ext.IsWatcherRunning) _ext.StopWatcher();
-                else _ext.StartWatcher();
-            };
-            actionRow.Children.Add(_toggleWatcherBtn);
-
-            var saveBtn = MakeButton("Save Config", _theme.BgElevated, _theme.TextPrimary, _theme.BorderSubtle);
-            saveBtn.Margin = new Thickness(0, 0, 6, 4);
-            saveBtn.Click += (s, e) => { SaveControlsToConfig(); AddLogLine("Config saved."); };
-            actionRow.Children.Add(saveBtn);
-
-            var importBtn = MakeButton("Import Legacy Config...", _theme.BgElevated, _theme.TextPrimary, _theme.BorderSubtle);
-            importBtn.Margin = new Thickness(0, 0, 0, 4);
-            importBtn.Click += (s, e) => OnImportLegacyConfig();
-            actionRow.Children.Add(importBtn);
-            header.Children.Add(actionRow);
-
+            UIElement header = BuildHeader();
             Grid.SetRow(header, 0);
             root.Children.Add(header);
 
-            // 2-column main workspace
             var cols = new Grid();
-            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
-            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.95, GridUnitType.Star) });
+            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.9, GridUnitType.Star) });
+            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
+            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.1, GridUnitType.Star) });
 
             var leftScroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Content = BuildLeftConfigAndPreviewStack()
+                Content = BuildSettings()
             };
             Grid.SetColumn(leftScroll, 0);
             cols.Children.Add(leftScroll);
 
-            var rightGrid = BuildRulesAndLogPanel();
+            Grid rightGrid = BuildRulesAndLogPanel();
             Grid.SetColumn(rightGrid, 2);
             cols.Children.Add(rightGrid);
 
@@ -164,31 +120,92 @@ namespace CloverEventWatcher
             Content = root;
         }
 
-        private StackPanel BuildLeftConfigAndPreviewStack()
+        private UIElement BuildHeader()
         {
-            var stack = new StackPanel();
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var importBtn = MakeButton("Import old settings", Brushes.Transparent, _theme.TextSecondary, Brushes.Transparent);
+            importBtn.ToolTip = "Take over the settings of the old Clover tool (romulti-config.json)";
+            importBtn.Margin = new Thickness(0, 0, 6, 0);
+            importBtn.Click += (s, e) => OnImportLegacyConfig();
+            actions.Children.Add(importBtn);
 
-            // Card 1: Discord & Server
-            var discordStack = new StackPanel();
-            discordStack.Children.Add(MakeSectionTitle("Discord & Server"));
-
-            _useSharedWebhookCheck = MakeCheckBox("Reuse RoMulti's Discord Webhook URL");
-            _useSharedWebhookCheck.Click += (s, e) =>
+            _toggleWatcherBtn = MakeButton("", CloverStyles.ActionBlue, Brushes.White, CloverStyles.ActionBlue);
+            _toggleWatcherBtn.FontWeight = FontWeights.SemiBold;
+            _toggleWatcherBtn.Padding = new Thickness(10, 6, 14, 6);
+            _toggleWatcherBtn.Click += (s, e) =>
             {
-                _webhookBox.IsEnabled = _useSharedWebhookCheck.IsChecked != true;
                 SaveControlsToConfig();
+                if (_ext.IsWatcherRunning) _ext.StopWatcher();
+                else _ext.StartWatcher();
             };
-            discordStack.Children.Add(_useSharedWebhookCheck);
+            actions.Children.Add(_toggleWatcherBtn);
 
-            discordStack.Children.Add(MakeLabel("Clover Webhook URL (optional override)"));
-            var whRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            whRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            whRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _webhookBox = MakeTextBox();
-            Grid.SetColumn(_webhookBox, 0);
-            whRow.Children.Add(_webhookBox);
+            var sign = new Border
+            {
+                Width = 38,
+                Height = 38,
+                CornerRadius = new CornerRadius(10),
+                Background = _theme.StatusGreenBg,
+                Margin = new Thickness(0, 0, 12, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new System.Windows.Shapes.Path
+                {
+                    Data = CloverStyles.Clover,
+                    Fill = _theme.StatusGreen,
+                    Width = 24,
+                    Height = 24,
+                    Stretch = Stretch.Uniform,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
 
-            var testWhBtn = MakeButton("Test", _theme.BgSurface, _theme.AccentBlue, _theme.BorderSubtle);
+            var titles = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            titles.Children.Add(new TextBlock
+            {
+                Text = "Clover Event Watcher",
+                FontSize = 16,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _theme.TextPrimary,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            string language = ChatOcrEngine.GetAvailableOcrLanguage();
+            _statusText = new Run { FontWeight = FontWeights.SemiBold };
+            var status = new TextBlock { FontSize = 12, Foreground = _theme.TextSecondary, TextTrimming = TextTrimming.CharacterEllipsis };
+            status.Inlines.Add(_statusText);
+            status.Inlines.Add(language == null ? new Run("  ·  Windows cannot read text: add an English language pack") { Foreground = _theme.StatusAmber }
+                : new Run("  ·  reads the chat as " + language));
+            titles.Children.Add(status);
+
+            var header = new DockPanel();
+            DockPanel.SetDock(actions, Dock.Right);
+            header.Children.Add(actions);
+            header.Children.Add(sign);
+            header.Children.Add(titles);
+            return new Border
+            {
+                BorderBrush = _theme.BorderSubtle,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(0, 0, 0, 12),
+                Margin = new Thickness(0, 0, 0, 12),
+                Child = header
+            };
+        }
+
+        private StackPanel BuildSettings()
+        {
+            var stack = new StackPanel { Margin = new Thickness(0, 0, 8, 0) };
+
+            stack.Children.Add(MakeSectionTitle("Discord"));
+            _useSharedWebhookCheck = MakeSwitch("Use RoMulti's webhook", "Send to the webhook that is set in RoMulti (Settings, Webhook)");
+            _useSharedWebhookCheck.Click += (s, e) => _webhookBox.IsEnabled = _useSharedWebhookCheck.IsChecked != true;
+            stack.Children.Add(_useSharedWebhookCheck);
+
+            stack.Children.Add(MakeLabel("Webhook URL"));
+            var whRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            _webhookBox = MakeTextBox("https://discord.com/api/webhooks/...");
+            Button testWhBtn = MakeButton("Test", _theme.BgElevated, _theme.TextPrimary, _theme.BorderSubtle);
+            testWhBtn.ToolTip = "Send a test message to Discord";
             testWhBtn.Margin = new Thickness(6, 0, 0, 0);
             testWhBtn.Click += async (s, e) =>
             {
@@ -198,7 +215,7 @@ namespace CloverEventWatcher
                     SaveControlsToConfig();
                     var res = await _ext.TestWebhookAsync();
                     if (!_detached)
-                        AddLogLine(res.Sent ? "Discord test webhook sent OK." : ("Webhook test failed: " + res.Message));
+                        AddLogLine(res.Sent ? "Discord test message sent." : ("Webhook test failed: " + res.Message));
                 }
                 catch (Exception ex)
                 {
@@ -210,237 +227,287 @@ namespace CloverEventWatcher
                     if (!_detached) testWhBtn.IsEnabled = true;
                 }
             };
-            Grid.SetColumn(testWhBtn, 1);
+            DockPanel.SetDock(testWhBtn, Dock.Right);
             whRow.Children.Add(testWhBtn);
-            discordStack.Children.Add(whRow);
+            whRow.Children.Add(_webhookBox);
+            stack.Children.Add(whRow);
 
-            var metaRow = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            var metaRow = new Grid();
             metaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             metaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             metaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
             var pingPanel = new StackPanel();
-            pingPanel.Children.Add(MakeLabel("Priority Ping (@everyone or <@UserID>)"));
-            _pingBox = MakeTextBox();
+            pingPanel.Children.Add(MakeLabel("Who to ping"));
+            _pingBox = MakeTextBox("@everyone");
+            _pingBox.ToolTip = "@everyone, or <@UserID> for one person";
             pingPanel.Children.Add(_pingBox);
-            Grid.SetColumn(pingPanel, 0);
             metaRow.Children.Add(pingPanel);
-
             var psPanel = new StackPanel();
-            psPanel.Children.Add(MakeLabel("Private Server Code (optional)"));
-            _psCodeBox = MakeTextBox();
+            psPanel.Children.Add(MakeLabel("Private server code"));
+            _psCodeBox = MakeTextBox("Optional");
             psPanel.Children.Add(_psCodeBox);
             Grid.SetColumn(psPanel, 2);
             metaRow.Children.Add(psPanel);
-            discordStack.Children.Add(metaRow);
+            stack.Children.Add(metaRow);
 
-            stack.Children.Add(WrapCard(discordStack, new Thickness(0, 0, 0, 10)));
+            stack.Children.Add(MakeDivider());
+            stack.Children.Add(MakeSectionTitle("Watching"));
+            _scanIntervalCombo = MakeSecondsBox(2, 3, 5, 8, 10, 15);
+            stack.Children.Add(MakeRow("Read the chat every", _scanIntervalCombo));
+            _autoPeekCheck = MakeSwitch("Wake AFK accounts for a look", "While you are away from the PC, sleeping AFK accounts are woken for a moment so that their chat can be read");
+            stack.Children.Add(_autoPeekCheck);
+            _peekIntervalCombo = MakeSecondsBox(30, 45, 60, 90, 120);
+            stack.Children.Add(MakeRow("Wake them every", _peekIntervalCombo));
+            _wakeAntiAfkCheck = MakeSwitch("Also read during Anti-AFK clicks", "RoMulti's Anti-AFK wakes an account anyway: its chat is read at that moment too");
+            stack.Children.Add(_wakeAntiAfkCheck);
+            _bgHoverCheck = MakeSwitch("Keep the chat visible in the background", "Tells Roblox that the mouse is over the chat, so that it does not fade. Your own mouse does not move.");
+            stack.Children.Add(_bgHoverCheck);
+            _watchMainCheck = MakeSwitch("Also watch the Main account", "Otherwise only the AFK Saver accounts are read");
+            stack.Children.Add(_watchMainCheck);
 
-            // Card 2: Scan & Smart Peek Options
-            var optStack = new StackPanel();
-            optStack.Children.Add(MakeSectionTitle("Scan & Smart Peek"));
+            stack.Children.Add(MakeDivider());
+            stack.Children.Add(MakeSectionTitle("Alerts"));
+            _attachShotCheck = MakeSwitch("Send a picture of the chat", "Adds the part of the chat with the event to the Discord message");
+            stack.Children.Add(_attachShotCheck);
+            _mapChangeCheck = MakeSwitch("Tell me when an account changes map", "Also when it is teleported to the Clover Library");
+            stack.Children.Add(_mapChangeCheck);
 
-            var intervals = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
-            intervals.Children.Add(new TextBlock { Text = "Scan:", Foreground = _theme.TextSecondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 4), FontSize = 12 });
-            _scanIntervalCombo = new ComboBox { Width = 62, Margin = new Thickness(0, 0, 10, 4) };
-            foreach (int sec in new[] { 2, 3, 5, 8, 10, 15 }) _scanIntervalCombo.Items.Add(sec + "s");
-            intervals.Children.Add(_scanIntervalCombo);
+            foreach (CheckBox box in new[] { _useSharedWebhookCheck, _autoPeekCheck, _wakeAntiAfkCheck, _bgHoverCheck, _watchMainCheck, _attachShotCheck, _mapChangeCheck })
+                box.Click += (s, e) => SaveControlsToConfig();
+            foreach (TextBox box in new[] { _webhookBox, _pingBox, _psCodeBox })
+                box.LostKeyboardFocus += (s, e) => SaveControlsToConfig();
+            foreach (ComboBox box in new[] { _scanIntervalCombo, _peekIntervalCombo })
+                box.SelectionChanged += (s, e) => SaveControlsToConfig();
 
-            intervals.Children.Add(new TextBlock { Text = "Auto-Peek:", Foreground = _theme.TextSecondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 4), FontSize = 12 });
-            _peekIntervalCombo = new ComboBox { Width = 64, Margin = new Thickness(0, 0, 0, 4) };
-            foreach (int sec in new[] { 30, 45, 60, 90, 120 }) _peekIntervalCombo.Items.Add(sec + "s");
-            intervals.Children.Add(_peekIntervalCombo);
-            optStack.Children.Add(intervals);
+            stack.Children.Add(MakeDivider());
+            stack.Children.Add(MakeSectionTitle("Try it"));
+            _captureTargetCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 8), HorizontalAlignment = HorizontalAlignment.Stretch };
+            stack.Children.Add(_captureTargetCombo);
 
-            _autoPeekCheck = MakeCheckBox("Smart Auto-Peek (briefly wakes AFK scouts when you are idle)");
-            _attachShotCheck = MakeCheckBox("Attach chat crop screenshot to Discord alert");
-            _mapChangeCheck = MakeCheckBox("Alert on map change / Clover Library teleport");
-            _bgHoverCheck = MakeCheckBox("Background chat hover (non-intrusive WM_MOUSEMOVE)");
-            _wakeAntiAfkCheck = MakeCheckBox("Wake chat right inside RoMulti Anti-AFK focus window");
-            _watchMainCheck = MakeCheckBox("Also watch Main account (in addition to AFK Saver scouts)");
-            foreach (var cb in new[] { _autoPeekCheck, _attachShotCheck, _mapChangeCheck, _bgHoverCheck, _wakeAntiAfkCheck, _watchMainCheck })
-                optStack.Children.Add(cb);
-
-            stack.Children.Add(WrapCard(optStack, new Thickness(0, 0, 0, 10)));
-
-            // Card 3: Live Test Capture
-            var capStack = new StackPanel();
-            capStack.Children.Add(MakeSectionTitle("Test Capture & OCR Preview"));
-
-            var capRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            capRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            capRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            capRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _captureTargetCombo = new ComboBox { Margin = new Thickness(0, 0, 6, 0) };
-            Grid.SetColumn(_captureTargetCombo, 0);
-            capRow.Children.Add(_captureTargetCombo);
-
-            _testCapBtn = MakeButton("Test Capture", _theme.BgSurface, _theme.TextPrimary, _theme.BorderSubtle);
-            _testCapBtn.Margin = new Thickness(0, 0, 6, 0);
+            var capRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
+            _testCapBtn = MakeButton("Read chat now", _theme.BgElevated, _theme.TextPrimary, _theme.BorderSubtle);
+            _testCapBtn.Margin = new Thickness(0, 0, 6, 6);
             _testCapBtn.Click += (s, e) => RunTestCapture(wakeFirst: false);
-            Grid.SetColumn(_testCapBtn, 1);
             capRow.Children.Add(_testCapBtn);
-
-            _wakeCapBtn = MakeButton("Wake & Capture", _theme.TealBg, _theme.TealAccent, _theme.TealAccent);
+            _wakeCapBtn = MakeButton("Wake and read", _theme.BgElevated, _theme.TextPrimary, _theme.BorderSubtle);
+            _wakeCapBtn.ToolTip = "For an account that is minimized or asleep";
+            _wakeCapBtn.Margin = new Thickness(0, 0, 0, 6);
             _wakeCapBtn.Click += (s, e) => RunTestCapture(wakeFirst: true);
-            Grid.SetColumn(_wakeCapBtn, 2);
             capRow.Children.Add(_wakeCapBtn);
-            capStack.Children.Add(capRow);
+            stack.Children.Add(capRow);
 
             _captureStatusText = new TextBlock
             {
-                Text = "Select an account and click Test Capture to verify chat OCR.",
+                Text = "Choose an account to check that its chat can be read.",
                 FontSize = 11.5,
                 Foreground = _theme.TextSecondary,
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 6)
+                Margin = new Thickness(0, 0, 0, 8)
             };
-            capStack.Children.Add(_captureStatusText);
+            stack.Children.Add(_captureStatusText);
 
-            _capturePreviewImage = new Image
-            {
-                MaxHeight = 140,
-                Stretch = Stretch.Uniform,
-                Margin = new Thickness(0, 0, 0, 6)
-            };
-            capStack.Children.Add(new Border
+            _capturePreviewImage = new Image { MaxHeight = 140, Stretch = Stretch.Uniform };
+            _capturePreviewEmpty = MakeEmptyText("The picture of the chat shows up here.");
+            var preview = new Grid { MinHeight = 64 };
+            preview.Children.Add(_capturePreviewEmpty);
+            preview.Children.Add(_capturePreviewImage);
+            stack.Children.Add(new Border
             {
                 Background = _theme.BgCanvas,
                 BorderBrush = _theme.BorderSubtle,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(4),
-                Margin = new Thickness(0, 0, 0, 6),
-                Child = _capturePreviewImage
+                Margin = new Thickness(0, 0, 0, 8),
+                Child = preview
             });
 
-            _captureOcrBox = new TextBox
-            {
-                IsReadOnly = true,
-                AcceptsReturn = true,
-                TextWrapping = TextWrapping.Wrap,
-                Height = 76,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Background = _theme.BgCanvas,
-                Foreground = _theme.TextPrimary,
-                BorderBrush = _theme.BorderSubtle,
-                FontFamily = new FontFamily("Consolas"),
-                FontSize = 11.5,
-                Padding = new Thickness(6)
-            };
-            capStack.Children.Add(_captureOcrBox);
-
-            stack.Children.Add(WrapCard(capStack, new Thickness(0)));
+            _captureOcrBox = MakeTextBox("The text that was read shows up here.");
+            _captureOcrBox.IsReadOnly = true;
+            _captureOcrBox.AcceptsReturn = true;
+            _captureOcrBox.TextWrapping = TextWrapping.Wrap;
+            _captureOcrBox.Height = 76;
+            _captureOcrBox.VerticalContentAlignment = VerticalAlignment.Top;
+            _captureOcrBox.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            _captureOcrBox.FontFamily = new FontFamily("Consolas");
+            _captureOcrBox.FontSize = 11.5;
+            stack.Children.Add(_captureOcrBox);
             return stack;
         }
 
         private Grid BuildRulesAndLogPanel()
         {
             var grid = new Grid();
-            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.45, GridUnitType.Star) });
-            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
-            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(0.75, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(2.4, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            var rulesOuter = new Grid();
-            rulesOuter.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            rulesOuter.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-            var title = MakeSectionTitle("Event Rules (" + EventCatalog.Rules.Count + ") — Click level to cycle");
-            Grid.SetRow(title, 0);
-            rulesOuter.Children.Add(title);
+            var top = new StackPanel();
+            top.Children.Add(MakeSectionTitle("Event rules"));
+            _ruleSearch = MakeTextBox("Search events");
+            _ruleSearch.TextChanged += (s, e) => FilterRules();
+            _ruleSearch.Margin = new Thickness(0, 0, 0, 8);
+            top.Children.Add(_ruleSearch);
+            var filterRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+            foreach (EventAlertLevel? level in new EventAlertLevel?[] { null, EventAlertLevel.Ping, EventAlertLevel.Normal, EventAlertLevel.Ignore })
+            {
+                RadioButton filter = MakeChoice("");
+                filter.Tag = level;
+                filter.IsChecked = level == null;
+                filter.Click += (s, e) => FilterRules();
+                _filters.Add(filter);
+                filterRow.Children.Add(filter);
+            }
+            top.Children.Add(filterRow);
+            grid.Children.Add(top);
 
             var rulesList = new StackPanel();
-            foreach (var rule in EventCatalog.Rules)
-            {
-                var r = rule;
-                var row = new Grid { Margin = new Thickness(0, 0, 0, 4) };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                textStack.Children.Add(new TextBlock
-                {
-                    Text = r.DisplayName,
-                    FontSize = 12,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = _theme.TextPrimary,
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                });
-                textStack.Children.Add(new TextBlock
-                {
-                    Text = r.Category + "  •  " + r.Hint,
-                    FontSize = 10.5,
-                    Foreground = _theme.TextSecondary,
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                });
-                Grid.SetColumn(textStack, 0);
-                row.Children.Add(textStack);
-
-                var levelBtn = MakeButton("Normal", _theme.AccentBlueBg, _theme.AccentBlue, _theme.AccentBlue);
-                levelBtn.MinWidth = 66;
-                levelBtn.Padding = new Thickness(6, 2, 6, 2);
-                levelBtn.FontSize = 11;
-                levelBtn.Click += (s, e) => CycleRuleLevel(r);
-                _ruleButtons[r.Id] = levelBtn;
-                Grid.SetColumn(levelBtn, 1);
-                row.Children.Add(levelBtn);
-
-                rulesList.Children.Add(new Border
-                {
-                    Background = _theme.BgCanvas,
-                    BorderBrush = _theme.BorderSubtle,
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(7),
-                    Padding = new Thickness(8, 5, 8, 5),
-                    Margin = new Thickness(0, 0, 0, 4),
-                    Child = row
-                });
-            }
-
-            var rulesScroll = new ScrollViewer
+            foreach (EventRule rule in EventCatalog.Rules)
+                rulesList.Children.Add(BuildRuleRow(rule));
+            _noRules = MakeEmptyText("No event fits.");
+            _noRules.Visibility = Visibility.Collapsed;
+            rulesList.Children.Add(_noRules);
+            Border rulesBox = MakeWell(new ScrollViewer
             {
                 Content = rulesList,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
-            };
-            Grid.SetRow(rulesScroll, 1);
-            rulesOuter.Children.Add(rulesScroll);
+            });
+            Grid.SetRow(rulesBox, 1);
+            grid.Children.Add(rulesBox);
 
-            var rulesCard = WrapCard(rulesOuter, new Thickness(0));
-            Grid.SetRow(rulesCard, 0);
-            grid.Children.Add(rulesCard);
+            TextBlock logTitle = MakeSectionTitle("Log");
+            logTitle.Margin = new Thickness(0, 14, 0, 8);
+            Grid.SetRow(logTitle, 2);
+            grid.Children.Add(logTitle);
 
-            // Activity log card
-            var logOuter = new Grid();
-            logOuter.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            logOuter.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            var logTitle = MakeSectionTitle("Clover Watcher Log");
-            Grid.SetRow(logTitle, 0);
-            logOuter.Children.Add(logTitle);
-
+            var line = new DataTemplate();
+            var lineText = new FrameworkElementFactory(typeof(TextBlock));
+            lineText.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding());
+            lineText.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+            line.VisualTree = lineText;
+            var row = new Style(typeof(ListBoxItem));
+            row.Setters.Add(new Setter(Control.TemplateProperty, CloverStyles.LogRow));
             var logList = new ListBox
             {
                 ItemsSource = _logItems,
-                Background = _theme.BgCanvas,
+                ItemTemplate = line,
+                ItemContainerStyle = row,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
                 Foreground = _theme.TextPrimary,
-                BorderBrush = _theme.BorderSubtle,
                 FontFamily = new FontFamily("Consolas"),
-                FontSize = 11
+                FontSize = 11.5,
+                Padding = new Thickness(0, 6, 0, 6)
             };
-            Grid.SetRow(logList, 1);
-            logOuter.Children.Add(logList);
-
-            var logCard = WrapCard(logOuter, new Thickness(0));
-            Grid.SetRow(logCard, 2);
-            grid.Children.Add(logCard);
-
+            ScrollViewer.SetHorizontalScrollBarVisibility(logList, ScrollBarVisibility.Disabled);
+            TextBlock noLog = MakeEmptyText("Nothing yet. Alerts and test results show up here.");
+            _logItems.CollectionChanged += (s, e) => noLog.Visibility = _logItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var log = new Grid();
+            log.Children.Add(logList);
+            log.Children.Add(noLog);
+            Border logBox = MakeWell(log);
+            Grid.SetRow(logBox, 3);
+            grid.Children.Add(logBox);
             return grid;
+        }
+
+        private Border BuildRuleRow(EventRule rule)
+        {
+            var row = new RuleRow { Rule = rule };
+            var choices = new StackPanel { Orientation = Orientation.Horizontal };
+            foreach (EventAlertLevel level in new[] { EventAlertLevel.Ignore, EventAlertLevel.Normal, EventAlertLevel.Ping })
+            {
+                EventAlertLevel picked = level;
+                RadioButton choice = MakeChoice(LevelName(level));
+                choice.ToolTip = level == EventAlertLevel.Ping ? "Discord message that pings" : level == EventAlertLevel.Normal ? "Discord message without a ping" : "No message";
+                System.Windows.Automation.AutomationProperties.SetName(choice, rule.DisplayName + ": " + LevelName(level));
+                choice.Click += (s, e) => SetRuleLevel(rule, picked);
+                row.Choices[level] = choice;
+                choices.Children.Add(choice);
+            }
+            var segment = new Border
+            {
+                Background = _theme.BgSurface,
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(2),
+                Margin = new Thickness(10, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = choices
+            };
+
+            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            text.Children.Add(new TextBlock
+            {
+                Text = rule.DisplayName,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _theme.TextPrimary,
+                TextWrapping = TextWrapping.Wrap
+            });
+            text.Children.Add(new TextBlock
+            {
+                Text = rule.Hint,
+                ToolTip = rule.Category + "\n" + rule.Hint,
+                FontSize = 11,
+                Foreground = _theme.TextSecondary,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+
+            var line = new DockPanel();
+            DockPanel.SetDock(segment, Dock.Right);
+            line.Children.Add(segment);
+            line.Children.Add(text);
+            row.Box = new Border
+            {
+                BorderBrush = _theme.BorderSubtle,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(0, 7, 8, 7),
+                Child = line
+            };
+            _ruleRows[rule.Id] = row;
+            return row.Box;
+        }
+
+        private void FilterRules()
+        {
+            RadioButton filter = _filters.FirstOrDefault(f => f.IsChecked == true);
+            var level = filter == null ? null : (EventAlertLevel?)filter.Tag;
+            string search = _ruleSearch.Text.Trim();
+            int shown = 0;
+            foreach (RuleRow row in _ruleRows.Values)
+            {
+                bool fits = (level == null || row.Level == level.Value) &&
+                    (row.Rule.DisplayName + " " + row.Rule.Category + " " + row.Rule.Hint).IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0;
+                row.Box.Visibility = fits ? Visibility.Visible : Visibility.Collapsed;
+                if (fits) shown++;
+            }
+            _noRules.Visibility = shown == 0 ? Visibility.Visible : Visibility.Collapsed;
+            StyleFilters();
+        }
+
+        private void StyleFilters()
+        {
+            foreach (RadioButton filter in _filters)
+            {
+                var level = (EventAlertLevel?)filter.Tag;
+                filter.Content = (level == null ? "All " : LevelName(level.Value) + " ") + _ruleRows.Values.Count(r => level == null || r.Level == level.Value);
+                bool on = filter.IsChecked == true;
+                filter.Background = on ? _theme.AccentBlueBg : Brushes.Transparent;
+                filter.Foreground = on ? _theme.AccentBlue : _theme.TextSecondary;
+            }
+        }
+
+        private static string LevelName(EventAlertLevel level)
+        {
+            return level == EventAlertLevel.Ping ? "Ping" : level == EventAlertLevel.Normal ? "Notify" : "Off";
         }
 
         private void LoadConfigIntoControls()
         {
             var cfg = _ext.GetConfigSnapshot();
+            _loading = true;
             _useSharedWebhookCheck.IsChecked = cfg.UseSharedRoMultiWebhook;
             _webhookBox.Text = cfg.WebhookUrl ?? "";
             _webhookBox.IsEnabled = !cfg.UseSharedRoMultiWebhook;
@@ -456,11 +523,15 @@ namespace CloverEventWatcher
             _watchMainCheck.IsChecked = cfg.WatchMainToo;
 
             foreach (var rule in EventCatalog.Rules)
-                StyleRuleButton(rule.Id, cfg.GetEffectiveLevel(rule));
+                ShowRuleLevel(rule.Id, cfg.GetEffectiveLevel(rule));
+            _loading = false;
+            FilterRules();
         }
 
+        // Every change is saved at once; there is no Save button to forget.
         private void SaveControlsToConfig()
         {
+            if (_loading || _detached) return;
             bool useShared = _useSharedWebhookCheck.IsChecked == true;
             string webhook = (_webhookBox.Text ?? "").Trim();
             string ping = string.IsNullOrWhiteSpace(_pingBox.Text) ? "@everyone" : _pingBox.Text.Trim();
@@ -491,73 +562,36 @@ namespace CloverEventWatcher
             });
         }
 
-        private void CycleRuleLevel(EventRule rule)
+        private void SetRuleLevel(EventRule rule, EventAlertLevel level)
         {
-            EventAlertLevel next = EventAlertLevel.Normal;
-            _ext.UpdateAndSaveConfig(cfg =>
-            {
-                var current = cfg.GetEffectiveLevel(rule);
-                next = current == EventAlertLevel.Ping
-                    ? EventAlertLevel.Normal
-                    : current == EventAlertLevel.Normal
-                        ? EventAlertLevel.Ignore
-                        : EventAlertLevel.Ping;
-                cfg.SetLevel(rule.Id, next);
-            });
-            StyleRuleButton(rule.Id, next);
+            _ext.UpdateAndSaveConfig(cfg => cfg.SetLevel(rule.Id, level));
+            ShowRuleLevel(rule.Id, level);
+            // The row stays in sight until the filter is used again, so a wrong click can be put right.
+            StyleFilters();
         }
 
-        private void StyleRuleButton(string ruleId, EventAlertLevel level)
+        private void ShowRuleLevel(string ruleId, EventAlertLevel level)
         {
-            Button btn;
-            if (!_ruleButtons.TryGetValue(ruleId, out btn)) return;
-            if (level == EventAlertLevel.Ping)
+            RuleRow row = _ruleRows[ruleId];
+            row.Level = level;
+            foreach (var choice in row.Choices)
             {
-                btn.Content = "PING";
-                btn.Background = _theme.StatusRedBg;
-                btn.Foreground = _theme.StatusRed;
-                btn.BorderBrush = _theme.StatusRed;
-            }
-            else if (level == EventAlertLevel.Normal)
-            {
-                btn.Content = "Normal";
-                btn.Background = _theme.AccentBlueBg;
-                btn.Foreground = _theme.AccentBlue;
-                btn.BorderBrush = _theme.AccentBlue;
-            }
-            else
-            {
-                btn.Content = "Ignore";
-                btn.Background = _theme.BgElevated;
-                btn.Foreground = _theme.TextSecondary;
-                btn.BorderBrush = _theme.BorderSubtle;
+                bool on = choice.Key == level;
+                choice.Value.IsChecked = on;
+                choice.Value.Background = !on ? Brushes.Transparent : level == EventAlertLevel.Ping ? _theme.StatusAmberBg : level == EventAlertLevel.Normal ? _theme.AccentBlueBg : _theme.BgHover;
+                choice.Value.Foreground = !on ? _theme.TextSecondary : level == EventAlertLevel.Ping ? _theme.StatusAmber : level == EventAlertLevel.Normal ? _theme.AccentBlue : _theme.TextPrimary;
             }
         }
 
         private void UpdateWatcherVisual(bool running)
         {
-            if (running)
-            {
-                _statusBadgeText.Text = "WATCHING";
-                _statusBadgeText.Foreground = _theme.StatusGreen;
-                _statusBadge.Background = _theme.StatusGreenBg;
-                _statusBadge.BorderBrush = _theme.StatusGreen;
-                _toggleWatcherBtn.Content = "Stop Watcher";
-                _toggleWatcherBtn.Background = _theme.StatusRedBg;
-                _toggleWatcherBtn.Foreground = _theme.StatusRed;
-                _toggleWatcherBtn.BorderBrush = _theme.StatusRed;
-            }
-            else
-            {
-                _statusBadgeText.Text = "STOPPED";
-                _statusBadgeText.Foreground = _theme.TextSecondary;
-                _statusBadge.Background = _theme.BgElevated;
-                _statusBadge.BorderBrush = _theme.BorderSubtle;
-                _toggleWatcherBtn.Content = "Start Watcher";
-                _toggleWatcherBtn.Background = _theme.StatusGreenBg;
-                _toggleWatcherBtn.Foreground = _theme.StatusGreen;
-                _toggleWatcherBtn.BorderBrush = _theme.StatusGreen;
-            }
+            _statusText.Text = running ? "Watching" : "Stopped";
+            _statusText.Foreground = running ? _theme.StatusGreen : _theme.TextSecondary;
+            Brush text = running ? (Brush)_theme.TextPrimary : Brushes.White;
+            _toggleWatcherBtn.Background = running ? _theme.BgElevated : CloverStyles.ActionBlue;
+            _toggleWatcherBtn.BorderBrush = running ? _theme.BorderSubtle : CloverStyles.ActionBlue;
+            _toggleWatcherBtn.Foreground = text;
+            _toggleWatcherBtn.Content = CloverStyles.IconAndText(running ? CloverStyles.Stop : CloverStyles.Play, running ? "Stop watcher" : "Start watcher", text);
         }
 
         internal void RefreshInstancesFromExtension()
@@ -607,7 +641,7 @@ namespace CloverEventWatcher
             try
             {
                 int pid = GetSelectedCapturePid();
-                _captureStatusText.Text = "Capturing & running WinRT OCR...";
+                _captureStatusText.Text = "Reading the chat...";
                 var preview = await _ext.TestCaptureAsync(pid, wakeFirst);
                 if (_detached) return;
 
@@ -633,6 +667,7 @@ namespace CloverEventWatcher
                 {
                     _capturePreviewImage.Source = null;
                 }
+                _capturePreviewEmpty.Visibility = _capturePreviewImage.Source == null ? Visibility.Visible : Visibility.Collapsed;
             }
             catch (Exception ex)
             {
@@ -681,18 +716,23 @@ namespace CloverEventWatcher
                 _logItems.RemoveAt(_logItems.Count - 1);
         }
 
-        private Border WrapCard(UIElement child, Thickness margin)
+        // A darker area for lists.
+        private Border MakeWell(UIElement child)
         {
             return new Border
             {
-                Background = _theme.BgElevated,
+                Background = _theme.BgCanvas,
                 BorderBrush = _theme.BorderSubtle,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(10),
-                Margin = margin,
+                Padding = new Thickness(12, 2, 4, 2),
                 Child = child
             };
+        }
+
+        private Border MakeDivider()
+        {
+            return new Border { Height = 1, Background = _theme.BorderSubtle, Margin = new Thickness(0, 14, 0, 14) };
         }
 
         private TextBlock MakeSectionTitle(string text)
@@ -700,7 +740,7 @@ namespace CloverEventWatcher
             return new TextBlock
             {
                 Text = text,
-                FontSize = 13,
+                FontSize = 13.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = _theme.TextPrimary,
                 Margin = new Thickness(0, 0, 0, 8)
@@ -712,53 +752,99 @@ namespace CloverEventWatcher
             return new TextBlock
             {
                 Text = text,
-                FontSize = 11,
+                FontSize = 11.5,
                 Foreground = _theme.TextSecondary,
-                Margin = new Thickness(0, 0, 0, 3)
+                Margin = new Thickness(0, 0, 0, 4)
             };
         }
 
-        private TextBox MakeTextBox()
+        private TextBlock MakeEmptyText(string text)
+        {
+            return new TextBlock
+            {
+                Text = text,
+                FontSize = 12,
+                Foreground = _theme.TextSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 14, 16, 14),
+                IsHitTestVisible = false
+            };
+        }
+
+        private TextBox MakeTextBox(string empty)
         {
             return new TextBox
             {
+                Template = CloverStyles.TextBox,
+                Tag = empty,
                 Background = _theme.BgCanvas,
                 Foreground = _theme.TextPrimary,
                 BorderBrush = _theme.BorderSubtle,
                 CaretBrush = _theme.TextPrimary,
-                Padding = new Thickness(7, 4, 7, 4),
-                FontSize = 12
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(7, 5, 7, 5),
+                MinHeight = 30,
+                FontSize = 12.5
             };
         }
 
-        private CheckBox MakeCheckBox(string text)
+        private CheckBox MakeSwitch(string text, string tip)
         {
             return new CheckBox
             {
-                Content = new TextBlock
-                {
-                    Text = text,
-                    TextWrapping = TextWrapping.Wrap,
-                    Foreground = _theme.TextPrimary,
-                    FontSize = 12
-                },
-                Foreground = _theme.TextPrimary,
-                Margin = new Thickness(0, 0, 0, 5)
+                Template = CloverStyles.Switch,
+                Content = MakeRowText(text),
+                Background = _theme.BgElevated,
+                BorderBrush = _theme.BorderSubtle,
+                Foreground = _theme.TextSecondary,
+                ToolTip = tip,
+                MinHeight = 30,
+                Cursor = Cursors.Hand
             };
+        }
+
+        private TextBlock MakeRowText(string text)
+        {
+            return new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, Foreground = _theme.TextPrimary, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        }
+
+        private DockPanel MakeRow(string text, FrameworkElement control)
+        {
+            var row = new DockPanel { MinHeight = 34 };
+            DockPanel.SetDock(control, Dock.Right);
+            row.Children.Add(control);
+            row.Children.Add(MakeRowText(text));
+            return row;
+        }
+
+        private static ComboBox MakeSecondsBox(params int[] seconds)
+        {
+            var box = new ComboBox { Width = 68, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            foreach (int value in seconds) box.Items.Add(value + "s");
+            return box;
+        }
+
+        private static RadioButton MakeChoice(string text)
+        {
+            return new RadioButton { Template = CloverStyles.Choice, Content = text, FontSize = 11.5, Padding = new Thickness(8, 3, 8, 3), Cursor = Cursors.Hand };
         }
 
         private static Button MakeButton(string text, Brush bg, Brush fg, Brush border)
         {
             return new Button
             {
+                Template = CloverStyles.Button,
                 Content = text,
                 Background = bg,
                 Foreground = fg,
                 BorderBrush = border,
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 4, 10, 4),
+                Padding = new Thickness(11, 5, 11, 5),
                 FontSize = 12,
-                Cursor = System.Windows.Input.Cursors.Hand
+                Cursor = Cursors.Hand
             };
         }
 

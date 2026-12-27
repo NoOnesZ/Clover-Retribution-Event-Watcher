@@ -29,6 +29,7 @@ namespace CloverEventWatcher
             Run("RobloxLogTracker parses join/disconnect lines and handles tracked place reset", TestRobloxLogTrackerParsingAndPlaces);
             Run("NormalizeVirtualScreenPoint clamps out-of-range coordinates and CropEventBox guards wide DualAuto span", TestCoordinateClampAndEventBoxCrop);
             Run("CloverView preserves non-preset scan intervals and detaches cleanly on Dispose", TestCloverViewCustomIntervalAndDetach);
+            Run("CloverView saves every change at once, sets rule levels directly and filters the rules", TestCloverViewSavesAndFilters);
             Run("DiscordNotifier chrome line does not suppress 2nd spawn and server-hop re-arms baseline safely", TestChromeReplayAndServerHopBaseline);
             Run("DiscordNotifier readable player chat, Auto-Peek baseline gating, lowercase mentions, and 15s Retry-After cap", TestReadableChatAutoPeekAndRetry);
             Run("ChatOcrEngine MergePositionedLines absorbs split fragments and CropEventBox rejects mixed Top/Bottom sections", TestMergeFragmentsAndMixedCropSections);
@@ -696,12 +697,8 @@ namespace CloverEventWatcher
                     var ext = new CloverExtension();
                     ext.Initialize(host);
                     var view = (CloverView)ext.CreateView();
-                    // Trigger "Save Config" button so SelectComboValue + ParseComboSeconds round-trip runs
-                    var rootGrid = (System.Windows.Controls.Grid)view.Content;
-                    var header = (System.Windows.Controls.StackPanel)rootGrid.Children[0];
-                    var actionRow = (System.Windows.Controls.WrapPanel)header.Children[1];
-                    var saveBtn = (System.Windows.Controls.Button)actionRow.Children[1];
-                    saveBtn.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                    // Any change writes all controls back, so SelectComboValue + ParseComboSeconds round-trip runs
+                    Click(Field<System.Windows.Controls.CheckBox>(view, "_mapChangeCheck"));
 
                     var persisted = CloverConfig.Load(Path.Combine(dir, "clover-config.json"));
                     Assert(persisted.ScanIntervalSeconds == 4 && persisted.AutoPeekIntervalSeconds == 50,
@@ -711,6 +708,77 @@ namespace CloverEventWatcher
                     // Dispose again must be idempotent and Detach must prevent post-dispose UI crashes
                     ext.Dispose();
                     view.Detach();
+                }
+                catch (Exception ex) { uiErr = ex; }
+            });
+            th.SetApartmentState(System.Threading.ApartmentState.STA);
+            th.Start();
+            th.Join();
+            if (uiErr != null) throw uiErr;
+        }
+
+        private static T Field<T>(CloverView view, string name)
+        {
+            return (T)typeof(CloverView).GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(view);
+        }
+
+        // Like a click of the user: changes the state and then raises Click.
+        private static void Click(System.Windows.Controls.Primitives.ButtonBase button)
+        {
+            typeof(System.Windows.Controls.Primitives.ButtonBase).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(button, null);
+        }
+
+        private static void TestCloverViewSavesAndFilters()
+        {
+            Exception uiErr = null;
+            var th = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    var dir = Path.Combine(_workRoot, "view-save-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(dir);
+                    string file = Path.Combine(dir, "clover-config.json");
+                    File.WriteAllText(file, "{\"ScanIntervalSeconds\":4,\"WatchMainToo\":false,\"PrivateServerCode\":\"abc\"}");
+                    var ext = new CloverExtension();
+                    ext.Initialize(new StubCloverHost(dir, new RoMulti.Extensions.ExtensionThemePalette { IsDark = true }));
+                    DateTime before = File.GetLastWriteTimeUtc(file);
+                    var view = (CloverView)ext.CreateView();
+                    Assert(File.GetLastWriteTimeUtc(file) == before, "Opening the page must not write the settings");
+
+                    Click(Field<System.Windows.Controls.CheckBox>(view, "_watchMainCheck"));
+                    CloverConfig saved = CloverConfig.Load(file);
+                    Assert(saved.WatchMainToo && saved.ScanIntervalSeconds == 4 && saved.PrivateServerCode == "abc", "A switch is saved at once and keeps the other settings");
+                    Field<System.Windows.Controls.ComboBox>(view, "_scanIntervalCombo").SelectedItem = "8s";
+                    Assert(CloverConfig.Load(file).ScanIntervalSeconds == 8, "A new interval is saved at once");
+
+                    var filters = Field<List<System.Windows.Controls.RadioButton>>(view, "_filters");
+                    var search = Field<System.Windows.Controls.TextBox>(view, "_ruleSearch");
+                    var rows = (System.Collections.IDictionary)Field<object>(view, "_ruleRows");
+                    Func<string, object, object> get = (name, row) => row.GetType().GetField(name).GetValue(row);
+                    Func<int> shown = () => rows.Values.Cast<object>().Count(x => ((System.Windows.UIElement)get("Box", x)).Visibility == System.Windows.Visibility.Visible);
+                    Assert(shown() == EventCatalog.Rules.Count, "All rules are shown at first");
+
+                    object devil = rows["devil_rift"];
+                    var choices = (Dictionary<EventAlertLevel, System.Windows.Controls.RadioButton>)get("Choices", devil);
+                    Click(choices[EventAlertLevel.Ignore]);
+                    EventRule rule = EventCatalog.Rules.First(x => x.Id == "devil_rift");
+                    Assert(CloverConfig.Load(file).GetEffectiveLevel(rule) == EventAlertLevel.Ignore, "Off is one click away and saved");
+                    Assert(choices.Values.Count(x => x.IsChecked == true) == 1 && choices[EventAlertLevel.Ignore].IsChecked == true, "Only the picked level is marked");
+                    Click(choices[EventAlertLevel.Ping]);
+                    Assert(CloverConfig.Load(file).GetEffectiveLevel(rule) == EventAlertLevel.Ping, "And back to Ping");
+
+                    Click(filters[1]);
+                    int pings = EventCatalog.Rules.Count(x => CloverConfig.Load(file).GetEffectiveLevel(x) == EventAlertLevel.Ping);
+                    Assert(shown() == pings && (string)filters[1].Content == "Ping " + pings, "The Ping filter shows the rules that ping: " + shown() + " of " + pings);
+                    search.Text = "devil";
+                    Assert(shown() == 1, "Search works together with the filter, got " + shown());
+                    search.Text = "no such event";
+                    Assert(shown() == 0 && Field<System.Windows.Controls.TextBlock>(view, "_noRules").Visibility == System.Windows.Visibility.Visible, "An empty result says so");
+
+                    ext.Dispose();
+                    before = File.GetLastWriteTimeUtc(file);
+                    Click(Field<System.Windows.Controls.CheckBox>(view, "_watchMainCheck"));
+                    Assert(CloverConfig.Load(file).WatchMainToo, "A closed page no longer saves");
                 }
                 catch (Exception ex) { uiErr = ex; }
             });
