@@ -22,8 +22,12 @@ build/
 bin/
 obj/
 
-# Local AI agent instructions
+# Local AI agent instructions & plans
 AGENTS.md
 AGENT.md
 agents.md
 agent.md
+.superpowers/
+docs/superpowers/
+docs/plans/
+docs/specs/
