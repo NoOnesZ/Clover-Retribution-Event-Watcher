@@ -58,6 +58,11 @@ public final class MainActivity extends Activity {
 
     private SharedPreferences settings;
     private TextView status;
+    private LinearLayout updateCard;
+    private TextView updateTitle;
+    private TextView updateDetail;
+    private TextView checkUpdatesLine;
+    private Button updateButton;
     private TextView lastEvent;
     private TextView deliveryStatus;
     private TextView autoServiceStatus;
@@ -125,6 +130,24 @@ public final class MainActivity extends Activity {
         title.setTypeface(null, Typeface.BOLD);
         add(page, title, 0);
         add(page, text("RoMulti · Android v" + appVersionName(), 15, SECONDARY), 4);
+
+        updateCard = card();
+        add(page, updateCard, 20);
+        add(updateCard, section("Update"), 0);
+        updateTitle = text("", 16, TEXT);
+        updateTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(updateCard, updateTitle, 8);
+        updateDetail = text("", 14, SECONDARY);
+        add(updateCard, updateDetail, 4);
+        updateButton = button("Update", BLUE, true);
+        updateButton.setOnClickListener(view -> {
+            if (WatchService.isRunning()) {
+                Toast.makeText(this, "Stop monitoring first.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            AppUpdater.install(this);
+        });
+        add(updateCard, updateButton, 12);
 
         LinearLayout capture = card();
         add(page, capture, 20);
@@ -293,6 +316,12 @@ public final class MainActivity extends Activity {
         webhookResult.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(discord, webhookResult, 8);
 
+        checkUpdatesLine = text("", 14, SECONDARY);
+        checkUpdatesLine.setGravity(Gravity.CENTER);
+        checkUpdatesLine.setMinHeight(dp(48));
+        checkUpdatesLine.setOnClickListener(view -> AppUpdater.check(this, true));
+        add(page, checkUpdatesLine, 12);
+
         page.requestFocus();
         refreshStatus();
     }
@@ -305,17 +334,33 @@ public final class MainActivity extends Activity {
             if (!isDestroyed()) refreshStatus();
         });
         refreshStatus();
+        AppUpdater.setListener(this::refreshUpdate);
+        refreshUpdate();
+        AppUpdater.check(this, false);
+    }
+
+    private void refreshUpdate() {
+        updateCard.setVisibility(AppUpdater.hasUpdate() ? View.VISIBLE : View.GONE);
+        updateTitle.setText(AppUpdater.title());
+        updateDetail.setText(AppUpdater.detail());
+        updateButton.setText(AppUpdater.button());
+        updateButton.setEnabled(!AppUpdater.isBusy());
+        String line = AppUpdater.checkLine();
+        checkUpdatesLine.setText(line);
+        checkUpdatesLine.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        AppUpdater.resumed(this);
         refreshStatus();
     }
 
     @Override
     protected void onStop() {
         PinOverlayManager.setVisibilityListener(null);
+        AppUpdater.setListener(null);
         settings.unregisterOnSharedPreferenceChangeListener(onChange);
         super.onStop();
     }
@@ -687,9 +732,9 @@ public final class MainActivity extends Activity {
             String name = Build.VERSION.SDK_INT >= 33
                 ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0)).versionName
                 : pm.getPackageInfo(getPackageName(), 0).versionName;
-            return (name != null && !name.trim().isEmpty()) ? name.trim() : "1.6.4";
+            return (name != null && !name.trim().isEmpty()) ? name.trim() : "1.6.5";
         } catch (Exception ignored) {
-            return "1.6.4";
+            return "1.6.5";
         }
     }
 }

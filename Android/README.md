@@ -14,6 +14,10 @@ The standalone Android detector uses the screen-sharing permission to scan lands
 
 To rotate your server code, open **Private server**, enter the new code and tap **Save code**. The next alert uses the saved code even if capture is already running. Save an empty field to leave the code out of future alerts.
 
+## Updates
+
+From version 1.6.5 on, the app looks for a new version on GitHub when it opens. Tap **Update** to download it, then confirm it in the Android window. The first time, Android asks you to allow "Install unknown apps" for this app. Your settings stay.
+
 ## Build and verification
 
 Use JDK 17 or newer, Gradle 8.11.1, and the Android 35 SDK. Set ANDROID_HOME to that SDK and run:
